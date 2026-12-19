@@ -151,39 +151,43 @@ def compose(seconds):
     return loop
 
 
-def compose_jingle(seconds=3.8):
-    """Title-screen chime: a soft rising bell arpeggio over a swelling Dmaj9
-    pad, with reverb, fading out before `seconds`. Same palette as the loop."""
+def compose_jingle(seconds=6.5):
+    """Title-screen chime: a slow, soft bell arpeggio over a Dmaj9 pad that
+    swells in and then eases away, with a long reverb tail and a gentle
+    cosine fade, so it settles rather than stops. Same palette as the loop."""
     rng = np.random.default_rng(2026)
     n = int(seconds * SR)
     t = np.arange(n) / SR
     mix = np.zeros((n, 2))
-    # pad swell: 0.5 s attack, gentle decay to silence by the end
-    env = np.minimum(1, t / 0.5) * np.clip((seconds - 0.3 - t) / (seconds - 0.8), 0, 1) ** 1.5
-    cutoff = 300 + 700 * np.minimum(1, t / 1.2)
+    # pad: 0.8 s swell, then a slow cosine ease to nothing by the end
+    ease = np.where(t < 2.0, 1.0, 0.5 + 0.5 * np.cos(np.pi * np.clip((t - 2.0) / (seconds - 2.0), 0, 1)))
+    env = np.minimum(1, t / 0.8) * ease
+    cutoff = 280 + 420 * np.minimum(1, t / 1.5)
     for i, m in enumerate(CHORDS[0]):
-        mix += (0.16, 0.10, 0.08, 0.06, 0.05)[i] * env[:, None] * pad_note(hz(m), n, rng, cutoff)
-    # arpeggio, panned left to right, then one high answering note
-    notes = [(0.15, 74, 0.2), (0.35, 78, 0.35), (0.55, 81, 0.5), (0.75, 85, 0.65), (0.95, 86, 0.8),
-             (1.45, 90, 0.5)]
-    blen = int(2.5 * SR)
-    for tb, m, pan in notes:
+        mix += (0.15, 0.09, 0.07, 0.05, 0.04)[i] * env[:, None] * pad_note(hz(m), n, rng, cutoff)
+    # unhurried arpeggio, left to right, then a soft answering A5
+    notes = [(0.30, 74, 0.25, 0.050), (0.65, 78, 0.38, 0.046), (1.00, 81, 0.50, 0.042),
+             (1.35, 85, 0.62, 0.038), (1.70, 86, 0.75, 0.036), (2.50, 81, 0.50, 0.030)]
+    blen = int(4.0 * SR)
+    for tb, m, pan, lvl in notes:
         s0 = int(tb * SR)
         e = min(n, s0 + blen)
-        b = bell(hz(m), blen, rng)[: e - s0] * (0.07 if m < 90 else 0.05)
+        b = bell(hz(m), blen, rng)[: e - s0] * lvl
         mix[s0:e, 0] += b * np.cos(pan * np.pi / 2)
         mix[s0:e, 1] += b * np.sin(pan * np.pi / 2)
-    ir = reverb_ir(2.5, rng, decay=0.9)
+    ir = reverb_ir(3.5, rng, decay=1.3)
     size = 1 << int(np.ceil(np.log2(n + len(ir))))
     wet = np.zeros_like(mix)
     for ch in range(2):
         spec = np.fft.rfft(mix[:, ch], size) * np.fft.rfft(ir[:, ch], size)
         wet[:, ch] = np.fft.irfft(spec, size)[:n]
-    out = 0.55 * mix + 0.7 * wet
-    fade = np.clip((seconds - t) / 0.6, 0, 1)                 # last 0.6 s fades to silence
-    out *= fade[:, None]
+    out = 0.5 * mix + 0.8 * wet
+    # the last 2.5 s settle away on a cosine, to true silence at the end
+    tail = np.clip((t - (seconds - 2.5)) / 2.5, 0, 1)
+    out *= (0.5 + 0.5 * np.cos(np.pi * tail))[:, None]
     out -= out.mean(0)
-    return out * (0.45 / np.abs(out).max())
+    out *= (0.5 + 0.5 * np.cos(np.pi * tail))[:, None]      # keep the end at exactly zero after DC removal
+    return out * (0.38 / np.abs(out).max())
 
 
 def resample(x, sr_in, sr_out):
