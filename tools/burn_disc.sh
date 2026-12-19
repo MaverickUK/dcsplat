@@ -26,10 +26,26 @@ EXPECT_MSINFO="0,11702"
 [ -f "$ISO" ] || { echo "No $ISO: run 'make disc' first." >&2; exit 1; }
 command -v cdrecord >/dev/null || { echo "cdrecord not found: brew install cdrtools" >&2; exit 1; }
 
-# On macOS cdrecord talks to CD writers through IOKit.
-DEV=${DEV:-IOCompactDiscServices}
+# On macOS cdrecord talks to CD writers through IOKit: IOCompactDiscServices
+# for drives macOS supports, IODVDServices for DVD writers it lists as
+# "Unsupported" (such as the LG GP60NS60).
+if [ -z "${DEV:-}" ]; then
+    for d in IOCompactDiscServices IODVDServices; do
+        if cdrecord dev="$d" -inq >/dev/null 2>&1; then DEV=$d; break; fi
+    done
+fi
+[ -n "${DEV:-}" ] || { echo "No CD writer answered (run with sudo; is the drive plugged in?)" >&2; exit 1; }
 echo "Using writer: $DEV"
-cdrecord dev="$DEV" -inq || { echo "No CD writer answered. Is the drive plugged in?" >&2; exit 1; }
+cdrecord dev="$DEV" -inq
+
+# Resume: a disc that already has the audio session, with the next session
+# at the right place, only needs the data track.
+HAVE=$(cdrecord dev="$DEV" -msinfo 2>/dev/null || true)
+RESUME=0
+if [ "$HAVE" = "$EXPECT_MSINFO" ]; then
+    RESUME=1
+    echo "This disc already has session 1 (next session at $HAVE): writing only the data track."
+fi
 
 # The blank disc's rated write speeds, from its ATIP
 ATIP=$(cdrecord dev="$DEV" -atip 2>&1 || true)
@@ -47,11 +63,14 @@ echo
 echo "This writes $ISO to the blank CD-R in the drive (two sessions). Ctrl-C now to stop."
 read -r -p "Press Return to burn at ${SPEED}x... "
 
-mkdir -p build
-dd if=/dev/zero bs=2352 count=300 of=build/audio.raw 2>/dev/null   # 4 s of silence
-
-echo "Session 1: audio track"
-cdrecord dev="$DEV" -v speed="$SPEED" -multi -audio build/audio.raw
+# Track-at-once for both sessions: some drives (e.g. the LG GP60NS60) reject
+# the cue sheet that session-at-once needs for the data track.
+if [ "$RESUME" = 0 ]; then
+    mkdir -p build
+    dd if=/dev/zero bs=2352 count=300 of=build/audio.raw 2>/dev/null   # 4 s of silence
+    echo "Session 1: audio track"
+    cdrecord dev="$DEV" -v speed="$SPEED" -tao -multi -audio build/audio.raw
+fi
 
 MSINFO=$(cdrecord dev="$DEV" -msinfo)
 echo "Next session starts at: $MSINFO"
@@ -62,5 +81,5 @@ if [ "$MSINFO" != "$EXPECT_MSINFO" ]; then
 fi
 
 echo "Session 2: data track"
-cdrecord dev="$DEV" -v speed="$SPEED" -eject -xa "$ISO"
+cdrecord dev="$DEV" -v speed="$SPEED" -tao -eject -xa "$ISO"
 echo "Done. Put the disc in the Dreamcast."
