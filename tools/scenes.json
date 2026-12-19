@@ -1,0 +1,74 @@
+{
+  "_comment": "Candidate scenes for the demo. 'args' go to make_scene.py; 'camera' is the default orbit (az, el in radians; dist, ty = target height). Captures live in ~/dreamcast-sdk/captures.",
+  "scenes": [
+    {
+      "id": "plush", "case": true, "title": "Plush on a Sled", "kind": "Object",
+      "blurb": "A real capture of a teddy on a wooden sled. The current hero scene: fur, scarf and wood grain.",
+      "source": "plush.splat", "url": "https://huggingface.co/cakewalk/splat-data/resolve/main/plush.splat",
+      "args": ["--flip-y", "--auto-level", "--size", "3.6"],
+      "camera": {"az": 0.6, "el": 0.3, "dist": 10.0, "ty": 1.3}
+    },
+    {
+      "id": "splat-garden", "title": "Splat Garden", "kind": "Procedural",
+      "blurb": "The original synthetic scene: a rainbow torus knot of stretched splats, flat ground discs, grass blades and fireflies.",
+      "source": null, "args": [],
+      "camera": {"az": 0.6, "el": 0.3, "dist": 9.0, "ty": 1.3}
+    },
+    {
+      "id": "sneaker", "case": true, "title": "Sneaker", "kind": "Object",
+      "blurb": "A single running shoe with glossy mesh and a bright sole. The capture carries a brand logo.",
+      "source": "nike.splat", "url": "https://huggingface.co/cakewalk/splat-data/resolve/main/nike.splat",
+      "args": ["--flip-y", "--auto-level", "--size", "3.6"],
+      "camera": {"az": 0.9, "el": 0.35, "dist": 9.0, "ty": 1.3}
+    },
+    {
+      "id": "bonsai", "case": true, "title": "Bonsai", "kind": "Object",
+      "blurb": "Pink blossom on a bonsai, standing on a cloth-draped table in a dark room. Fine detail, small on screen.",
+      "source": "bonsai-7k-mini.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/bonsai/bonsai-7k-mini.splat",
+      "args": ["--flip-y", "--auto-level"],
+      "camera": {"az": 0.6, "el": 0.3, "dist": 7.0, "ty": 1.6}
+    },
+    {
+      "id": "bicycle", "case": true, "title": "Bicycle and Bench", "kind": "Outdoor object",
+      "blurb": "A white road bike leaning on a park bench, on a patch of grass and gravel. Thin spokes and slats.",
+      "source": "bicycle-7k-mini.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/bicycle/bicycle-7k-mini.splat",
+      "args": ["--flip-y", "--auto-level"],
+      "camera": {"az": 1.57, "el": 0.3, "dist": 7.0, "ty": 1.3}
+    },
+    {
+      "id": "kitchen", "case": true, "title": "Kitchen Table", "kind": "Indoor diorama",
+      "blurb": "A model bulldozer on a kitchen table with chairs, cropped from a full kitchen capture.",
+      "source": "kitchen-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/kitchen/kitchen-7k.splat",
+      "args": ["--flip-y", "--auto-level", "--keep-radius", "0.8"],
+      "camera": {"az": 2.1, "el": 0.35, "dist": 5.5, "ty": 1.3}
+    },
+    {
+      "id": "garden-tight", "case": true, "title": "Garden Table", "kind": "Outdoor diorama",
+      "blurb": "A stone table on a lawn, cropped tight so all 16k splats go to the lawn and table.",
+      "source": "garden-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/garden/garden-7k.splat",
+      "args": ["--flip-y", "--auto-level", "--keep-radius", "0.8"],
+      "camera": {"az": 2.1, "el": 0.35, "dist": 6.0, "ty": 1.3}
+    },
+    {
+      "id": "garden-wide", "title": "Garden, Wide", "kind": "Outdoor scene",
+      "blurb": "The same garden with the house wall and hedges behind it. More scene, fewer splats per object, more overdraw.",
+      "source": "garden-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/garden/garden-7k.splat",
+      "args": ["--flip-y", "--auto-level", "--keep-radius", "1.4"],
+      "camera": {"az": 0.0, "el": 0.3, "dist": 5.0, "ty": 1.3}
+    },
+    {
+      "id": "living-room", "title": "Living Room", "kind": "Enclosed room",
+      "blurb": "Camera inside a real living room: sofa, rug, plant and window on one side, piano and door on the other. Walls in every direction.",
+      "source": "room-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/room/room-7k.splat",
+      "args": ["--flip-y", "--auto-level"],
+      "camera": {"az": 3.14, "el": 0.3, "dist": 2.5, "ty": 1.0}
+    },
+    {
+      "id": "playroom", "title": "Playroom", "kind": "Enclosed room",
+      "blurb": "A child's playroom under a staircase, with toys across the floor and shelves. Large flat wall splats, close to the camera.",
+      "source": "playroom-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/playroom/playroom-7k.splat",
+      "args": ["--flip-y", "--auto-level"],
+      "camera": {"az": 3.14, "el": 0.3, "dist": 2.5, "ty": 1.0}
+    }
+  ]
+}

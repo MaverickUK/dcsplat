@@ -1,0 +1,17 @@
+# build outputs
+*.o
+*.elf
+*.bin
+*.cdi
+romdisk.img
+romdisk_tmp.*
+
+# baked scenes and downloaded scans: derived from third-party captures under
+# their own (mostly non-commercial) licences, so they are not redistributed.
+# Run `python3 tools/fetch_captures.py` and `make scenes` to recreate them.
+romdisk/*.gsp
+romdisk/logo.tex
+captures
+
+__pycache__/
+.DS_Store
