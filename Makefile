@@ -76,6 +76,28 @@ disc: dcsplat-cd.elf $(DISC_FILES)
 	$(MKDCDISC) -e dcsplat-cd.elf -D $(DISC_DIR) -n DCSPLAT -a MAVERICKUK \
 	    -o build/dcsplat.cdi -I -N --allow-overwrite
 
+# ---- Self-contained SD build ----------------------------------------------
+# For DreamShell's file manager (no disc emulation): five scenes, both music
+# encodings and the textures in a romdisk inside one binary.
+SD_DIR = build/sdrom
+SD_SCENES = 00-plush 01-splat-garden 02-sneaker 04-bicycle 08-living-room
+
+dcsplat-sd.elf: src/main.o $(DISC_FILES)
+	rm -rf $(SD_DIR) && mkdir -p $(SD_DIR)
+	for s in $(SD_SCENES); do cp romdisk/$$s.gsp $(SD_DIR)/; done
+	cp $(DISC_FILES) $(SD_DIR)/
+	$(KOS_GENROMFS) -f build/sdrom.img -d $(SD_DIR)
+	$(KOS_BASE)/utils/bin2c/bin2c build/sdrom.img build/sdrom_tmp.c romdisk
+	kos-cc -o build/sdrom_tmp.o -c build/sdrom_tmp.c
+	$(KOS_CC) -o build/sdrom.o -r build/sdrom_tmp.o -L$(KOS_BASE)/lib/$(KOS_ARCH) \
+	    -L$(KOS_BASE)/addons/lib/$(KOS_ARCH) -L$(KOS_PORTS)/lib -Wl,--whole-archive -lromdiskbase -nostdlib
+	kos-cc -o $@ src/main.o build/sdrom.o
+
+dcsplat-sd.bin: dcsplat-sd.elf
+	$(KOS_OBJCOPY) -O binary $< $@
+
+sd: dcsplat-sd.bin
+
 clean: rm-elf
 	-rm -f $(OBJS) romdisk.img romdisk_tmp.c romdisk/logo.tex romdisk/music.adpcm romdisk/jingle.adpcm
 	-rm -rf build
@@ -89,4 +111,4 @@ $(TARGET): $(OBJS)
 run: $(TARGET)
 	$(FLYCAST) $(CURDIR)/$(TARGET)
 
-.PHONY: all scenes clean rm-elf run disc
+.PHONY: all scenes clean rm-elf run disc sd
