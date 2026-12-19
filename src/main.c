@@ -77,8 +77,21 @@ static const char *const light_names[LIGHT_MODES] = {
     "BAKED", "FOG HEADLAMP", "POINT GLOW", "DIFFUSE", "DIFFUSE + FOG"
 };
 static int light_mode = LIGHT_DIFFUSE;
+static int music_variant;                 /* 0 = encoding A, 1 = B (see music_load) */
 static uint32_t *lit_cols;                /* cached diffuse colours, see update_lighting() */
 static int lit_phase, lit_valid;
+/* Splat quad extent: 2.5 sigma (default) or 2.0 (about 35% less fill), as an
+   A/B test for the PowerVR. The texture is built for 2.5 sigma, so the
+   smaller quad samples its middle 80%. Hold X to switch. */
+static float sigma_k = SIGMA_K;
+static uint32_t spr_auv = 0x00000000, spr_buv = 0x3f800000, spr_cuv = 0x3f803f80;
+static void set_extent(float k) {
+    sigma_k = k;
+    float c = 0.5f * k / SIGMA_K, lo = 0.5f - c, hi = 0.5f + c;
+    spr_auv = PVR_PACK_16BIT_UV(lo, lo);
+    spr_buv = PVR_PACK_16BIT_UV(hi, lo);
+    spr_cuv = PVR_PACK_16BIT_UV(hi, hi);
+}
 
 /* Translucency ordering: 0 = PowerVR autosort (per pixel, in hardware),
    1 = CPU presort (per splat, bucket sort by depth; the PowerVR then blends in
@@ -123,6 +136,49 @@ typedef struct {
     uint32_t flags;                       /* bit 0: glass display case */
     char title[40];
 } gsp_header_t;                           /* 96 bytes */
+
+/* Assets: on a disc build they sit on the CD (the program carries no
+   romdisk); otherwise in the romdisk. */
+static const char *asset_path(const char *name) {
+    static char buf[4][96];
+    static int k;
+    char *p = buf[k++ & 3];
+    snprintf(p, 96, "/cd/%s", name);
+    file_t f = fs_open(p, O_RDONLY);
+    if(f >= 0) {
+        fs_close(f);
+        return p;
+    }
+    snprintf(p, 96, "/rd/%s", name);
+    return p;
+}
+
+/* A whole file: mapped in place on the romdisk, read into RAM from the CD.
+   Returns NULL if missing. */
+static const uint8_t *load_asset(const char *name, size_t *size) {
+    file_t f = fs_open(asset_path(name), O_RDONLY);
+    if(f < 0)
+        return NULL;
+    *size = fs_total(f);
+    const uint8_t *p = fs_mmap(f);
+    if(!p) {
+        uint8_t *buf = memalign(32, *size);
+        if(buf && fs_read(f, buf, *size) == (ssize_t)*size)
+            p = buf;
+        else
+            free(buf);
+    }
+    if(!p)
+        fs_close(f);                          /* a mapped file stays open */
+    return p;
+}
+
+/* Shown on screen: there is no console on a TV. */
+static char warn_text[64];
+static void warn(const char *msg) {
+    printf("%s\n", msg);
+    snprintf(warn_text, sizeof(warn_text), "%s", msg);
+}
 
 #define MAX_SCENES 32
 static char scene_paths[MAX_SCENES][64];
@@ -581,7 +637,7 @@ static void setup_pvr(void) {
         .opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_32,
                        PVR_BINSIZE_0, PVR_BINSIZE_16 },
         .vertex_buf_size = MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024,
-        .opb_overflow_count = 10,
+        .opb_overflow_count = 20,             /* hot tiles hold thousands of splats */
     };
     pvr_init(&params);
     pvr_set_bg_color(SCENE_BG);
@@ -675,11 +731,11 @@ static void setup_pvr(void) {
         pvr_txr_load_ex(disc, disc_tex, 64, 64, PVR_TXRLOAD_16BPP);
         word_tex = pvr_mem_malloc(WORD_W * WORD_H * 2);
         uint16_t *word = malloc(WORD_W * WORD_H * 2);
-        FILE *f = fopen("/rd/logo.tex", "rb");
+        FILE *f = fopen(asset_path("logo.tex"), "rb");
         if(f && fread(word, 2, WORD_W * WORD_H, f) == WORD_W * WORD_H)
             pvr_txr_load_ex(word, word_tex, WORD_W, WORD_H, PVR_TXRLOAD_16BPP);
         else
-            printf("logo.tex missing\n");
+            warn("LOGO.TEX MISSING");
         if(f) fclose(f);
         free(word);
 
@@ -817,7 +873,8 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
                                                                      const int presort) {
 
     const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
-    const float k = SIGMA_K * size_mul[size_mode];   /* quad half-size in sigmas */
+    const float k = sigma_k * size_mul[size_mode];   /* quad half-size in sigmas */
+    const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
     const float max_r = 220.0f;                      /* skip splats this big: fill-rate killers */
     const pvr_sprite_hdr_t *hdr =
         (mode == LIGHT_FOG || mode == LIGHT_DIFFUSE_FOG) ? &hdr_fog :
@@ -958,9 +1015,9 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         q[0].f = sy + ay + by; q[1].f = iz;
         q[2].f = sx - ax + bx; q[3].f = sy - ay + by;                /* D: uv (0,1) */
         q[4].u = 0;
-        q[5].u = 0x00000000;                                         /* A uv */
-        q[6].u = 0x3f800000;                                         /* B uv: u=1.0 v=0 */
-        q[7].u = 0x3f803f80;                                         /* C uv: u=1.0 v=1.0 */
+        q[5].u = auv;                                                /* A uv (0,0) at 2.5 sigma */
+        q[6].u = buv;                                                /* B uv (1,0) */
+        q[7].u = cuv;                                                /* C uv (1,1) */
         pvr_dr_commit(q);
         drawn++;
     }
@@ -1476,7 +1533,7 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
         q = pvr_dr_target();
         q[0].f = r->sy + r->ay + r->by; q[1].f = r->iz;
         q[2].f = r->sx - r->ax + r->bx; q[3].f = r->sy - r->ay + r->by;
-        q[4].u = 0; q[5].u = 0x00000000; q[6].u = 0x3f800000; q[7].u = 0x3f803f80;
+        q[4].u = 0; q[5].u = spr_auv; q[6].u = spr_buv; q[7].u = spr_cuv;
         pvr_dr_commit(q);
     }
 }
@@ -1627,10 +1684,12 @@ static void render_title(float t) {
         hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xffc0cad6);
         hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xfff0f4f8);
         hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xfff0f4f8);
-        hud_text_centred(388, "HOLD B MUSIC  HOLD START SORTING", 0xfff0f4f8);
+        hud_text_centred(388, "HOLD: B MUSIC  X EXTENT  Y CODEC  START SORT", 0xfff0f4f8);
         hud_text_centred(416, title_url, 0xffffc83d);
         if(((int)(t * 2.0f)) & 1)
-            hud_text_centred(446, "PRESS START", 0xffffffff);
+            hud_text_centred(446, "PRESS START    Y FOR BENCHMARK", 0xffffffff);
+        if(warn_text[0])
+            hud_text_centred(300, warn_text, 0xffff6060);
     }
     pvr_list_finish();
     pvr_list_begin(PVR_LIST_PT_POLY);
@@ -1713,10 +1772,15 @@ static void render_hud(const pvr_stats_t *st) {
         snprintf(line, sizeof(line), "CAMERA %s", director_on ? director_shot_name() : "MANUAL");
         hud_text(16, 124, line, 0xff80c0ff);
         hud_text(16, 142, sort_mode ? "SORT CPU PRESORT" : "SORT PVR AUTOSORT", 0xff80c0ff);
+        snprintf(line, sizeof(line), "EXTENT %.1f SIGMA  MUSIC %c", (double)sigma_k,
+                 music_variant ? 'B' : 'A');
+        hud_text(16, 160, line, 0xff80c0ff);
         if(size_mode) {
             snprintf(line, sizeof(line), "SIZE X%.2f", (double)size_mul[size_mode]);
-            hud_text(16, 160, line, 0xff80c0ff);
+            hud_text(16, 178, line, 0xff80c0ff);
         }
+        if(warn_text[0])
+            hud_text(16, 196, warn_text, 0xffff6060);
         snprintf(line, sizeof(line), "%d/%d %s", scene_index + 1, scene_count, scene_title);
         hud_text(16, 430, line, 0xffffe070);
         hud_text(16, 448, "GAUSSIAN SPLATTING ON SH4 + PVR2", 0xff90a0b0);
@@ -1833,6 +1897,10 @@ enum { SRC_JINGLE, SRC_SILENCE, SRC_MUSIC };
 static int music_src = SRC_MUSIC;
 static const uint8_t *jingle_data;
 static size_t jingle_half, jingle_pos;
+/* A/B: two encodings of the music and jingle, for a decoder without (A) and
+   with (B) a x254/256 leak; which matches the real AICA is untested. Hold Y
+   to switch. B is only on the disc (RAM allows both there). */
+static const uint8_t *music_enc[2], *jingle_enc[2];
 #define JINGLE_VOL 190
 
 /* Direct stream callback: copy the next `req` bytes of each channel into the
@@ -1880,24 +1948,29 @@ static size_t music_fill(snd_stream_hnd_t hnd, uintptr_t left, uintptr_t right, 
 }
 
 static void music_load(void) {
-    file_t fd = fs_open("/rd/music.adpcm", O_RDONLY);
-    if(fd < 0) {
-        printf("music.adpcm missing\n");
+    size_t size = 0, jsize = 0, s2 = 0;
+    music_enc[0] = load_asset("music.adpcm", &size);
+    if(!music_enc[0]) {
+        warn("MUSIC.ADPCM MISSING");
         return;
     }
-    music_half = fs_total(fd) / 2;
-    music_data = fs_mmap(fd);             /* romdisk: a pointer into the image, no copy */
-    if(!music_data || snd_stream_init() < 0) {
-        printf("music: no stream\n");
+    music_enc[1] = load_asset("musicb.adpcm", &s2);
+    if(s2 != size)
+        music_enc[1] = NULL;
+    music_half = size / 2;
+    music_data = music_enc[0];
+    if(snd_stream_init() < 0) {
+        warn("SOUND INIT FAILED");
         music_data = NULL;
         return;
     }
-    /* the title jingle: 3.8 s of the same ADPCM, played through the stream */
-    file_t jf = fs_open("/rd/jingle.adpcm", O_RDONLY);
-    if(jf >= 0) {
-        jingle_half = fs_total(jf) / 2;
-        jingle_data = fs_mmap(jf);
-    }
+    /* the title jingle, played through the same stream */
+    jingle_enc[0] = load_asset("jingle.adpcm", &jsize);
+    jingle_enc[1] = load_asset("jingleb.adpcm", &s2);
+    if(s2 != jsize)
+        jingle_enc[1] = NULL;
+    jingle_half = jsize / 2;
+    jingle_data = jingle_enc[0];
     music_stream = snd_stream_alloc(NULL, SND_STREAM_BUFFER_MAX_ADPCM);
     if(music_stream == SND_STREAM_INVALID) {
         music_data = NULL;
@@ -1932,6 +2005,23 @@ static void __attribute__((unused)) music_start(void) {
         snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
         music_playing = 1;
     }
+}
+
+/* A/B the music encoding: restart the stream on the other data from the same
+   position, fading in from silence (a restart resets the decoder, so the
+   first moments are mismatched; they play at volume 0). */
+static void music_switch_variant(void) {
+    if(!music_enc[1] || !music_playing)
+        return;
+    music_variant = !music_variant;
+    music_data = music_enc[music_variant];
+    if(jingle_enc[music_variant])
+        jingle_data = jingle_enc[music_variant];
+    snd_stream_stop(music_stream);
+    snd_stream_volume(music_stream, 0);
+    music_sent = 0;
+    music_fade = 0.0f;
+    snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
 }
 
 /* Keep the stream fed and fade towards on/off: in over 4 s, out over 1 s. */
@@ -1993,7 +2083,20 @@ static int handle_input(void) {
             show_hud = !show_hud;
         b_held = (now & CONT_B) != 0;
     }
-    if(pressed & CONT_X) show_case = !show_case;
+    /* X: tap for the glass case, hold for the splat extent (A/B) */
+    {
+        static uint64_t x_down;
+        static int x_used, x_held;
+        uint64_t t = timer_ms_gettime64();
+        if(pressed & CONT_X) { x_down = t; x_used = 0; }
+        if((now & CONT_X) && !x_used && t - x_down > 900) {
+            set_extent(sigma_k > 2.25f ? 2.0f : SIGMA_K);
+            x_used = 1;
+        }
+        if(!(now & CONT_X) && x_held && !x_used)
+            show_case = !show_case;
+        x_held = (now & CONT_X) != 0;
+    }
     /* Start: tap for splat size, hold for a second to switch the sort mode */
     {
         static uint64_t start_down;
@@ -2008,7 +2111,20 @@ static int handle_input(void) {
             size_mode = (size_mode + 1) % 3;
         prev_start_held = (now & CONT_START) != 0;
     }
-    if(pressed & CONT_Y) light_mode = (light_mode + 1) % LIGHT_MODES;
+    /* Y: tap for the light mode, hold for the music encoding (A/B) */
+    {
+        static uint64_t y_down;
+        static int y_used, y_held;
+        uint64_t t = timer_ms_gettime64();
+        if(pressed & CONT_Y) { y_down = t; y_used = 0; }
+        if((now & CONT_Y) && !y_used && t - y_down > 900) {
+            music_switch_variant();
+            y_used = 1;
+        }
+        if(!(now & CONT_Y) && y_held && !y_used)
+            light_mode = (light_mode + 1) % LIGHT_MODES;
+        y_held = (now & CONT_Y) != 0;
+    }
     if(pressed & CONT_DPAD_RIGHT) request_scene(+1, 1);
     if(pressed & CONT_DPAD_LEFT)  request_scene(-1, 1);
 
@@ -2031,6 +2147,158 @@ static int handle_input(void) {
     if(cam_dist < 0.5f) cam_dist = 0.5f;
     if(cam_dist > 20.0f) cam_dist = 20.0f;
     return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Benchmark: every scene from its default camera, in PowerVR autosort and   */
+/* CPU presort, about 3 s each. Then a table to photograph (also on serial). */
+/* ------------------------------------------------------------------------ */
+
+typedef struct { float fps, cpu, gpu; int opb_k; } bench_cell_t;
+static bench_cell_t bench_res[MAX_SCENES][2];
+static char bench_names[MAX_SCENES][13];
+static int bench_on, bench_scene, bench_cfg, bench_frames;
+static float bench_t, bench_cpu, bench_gpu;
+static int bench_opb;
+#define BENCH_SETTLE 1.2f
+#define BENCH_MEASURE 3.0f
+
+static void bench_enter_scene(int idx) {
+    load_scene(idx);
+    director_reset();
+    apply_fog();
+    trans_state = TRANS_NONE;
+    clip_y = 1e30f;
+}
+
+static void bench_start(void) {
+    bench_on = 1;
+    bench_scene = 0;
+    bench_cfg = 0;
+    bench_t = 0.0f;
+    director_on = 0;
+    show_hud = 1;
+    light_mode = LIGHT_DIFFUSE;
+    show_case = 1;
+    size_mode = 0;
+    set_extent(SIGMA_K);
+    sort_mode = 0;
+    bench_enter_scene(0);
+}
+
+/* Called once per frame with that frame's stats. Returns 1 when finished. */
+static int bench_update(float dt, const pvr_stats_t *st) {
+    bench_t += dt;
+    if(bench_t < BENCH_SETTLE) {
+        bench_frames = 0; bench_cpu = bench_gpu = 0.0f; bench_opb = 0;
+        return 0;
+    }
+    bench_frames++;
+    bench_cpu += cpu_ms;
+    bench_gpu += (float)(st->rnd_last_time / 1000) / 1000.0f;
+    if((int)st->opb_overflow_used > bench_opb) bench_opb = (int)st->opb_overflow_used;
+    if(bench_t < BENCH_SETTLE + BENCH_MEASURE)
+        return 0;
+
+    snprintf(bench_names[bench_scene], sizeof(bench_names[0]), "%.12s", scene_title);
+    bench_cell_t *c = &bench_res[bench_scene][bench_cfg];
+    c->fps = bench_frames / (bench_t - BENCH_SETTLE);
+    c->cpu = bench_cpu / bench_frames;
+    c->gpu = bench_gpu / bench_frames;
+    c->opb_k = bench_opb / 1024;
+    printf("BENCH %d %s %s fps %.1f cpu %.2f gpu %.2f opb %dK\n", bench_scene + 1, scene_title,
+           bench_cfg ? "presort" : "autosort", (double)c->fps, (double)c->cpu, (double)c->gpu, c->opb_k);
+    bench_t = 0.0f;
+    if(++bench_scene < scene_count) {
+        bench_enter_scene(bench_scene);
+        return 0;
+    }
+    /* end of a pass: pass 1 is autosort, pass 2 presort. The table is shown
+       after each, so pass 1's numbers survive even if presort misbehaves. */
+    return 1;
+}
+
+/* After a pass's results: start pass 2 (presort), or finish. */
+static int bench_next_pass(void) {
+    if(bench_cfg == 1)
+        return 0;
+    bench_cfg = 1;
+    sort_mode = 1;
+    bench_scene = 0;
+    bench_t = 0.0f;
+    bench_enter_scene(0);
+    return 1;
+}
+
+
+/* The results table, until a button is pressed. */
+static void bench_results(int pass) {
+    pvr_set_bg_color(TITLE_BG);
+    int held = 1;
+    for(;;) {
+        maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+        cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
+        int any = st && st->buttons;
+        if(any && !held)
+            break;
+        held = any;
+#ifdef DCSPLAT_AUTOBENCH
+        static int shown;
+        if(++shown > 120) { printf("BENCH DONE\n"); break; }
+#endif
+        if(music_playing)
+            snd_stream_poll(music_stream);
+        pvr_wait_ready();
+        pvr_scene_begin();
+        pvr_list_begin(PVR_LIST_OP_POLY);
+        pvr_prim(&hud_hdr, sizeof(hud_hdr));
+        hud_text(16, 12, "BENCHMARK       AUTOSORT         PRESORT", 0xffffc83d);
+        hud_text(16, 30, "SCENE         FPS  CPU  GPU    FPS  CPU  GPU  OPB", 0xffffc83d);
+        char line[80];
+        for(int i = 0; i < scene_count; i++) {
+            const bench_cell_t *a = &bench_res[i][0], *b = &bench_res[i][1];
+            if(pass == 0)
+                snprintf(line, sizeof(line), "%-12.12s %4.1f %4.1f %4.1f      -    -    -  %dK",
+                         bench_names[i], (double)a->fps, (double)a->cpu, (double)a->gpu, a->opb_k);
+            else
+                snprintf(line, sizeof(line), "%-12.12s %4.1f %4.1f %4.1f   %4.1f %4.1f %4.1f  %dK",
+                         bench_names[i], (double)a->fps, (double)a->cpu, (double)a->gpu,
+                         (double)b->fps, (double)b->cpu, (double)b->gpu,
+                         a->opb_k > b->opb_k ? a->opb_k : b->opb_k);
+            hud_text(16, 56 + i * 22, line, 0xfff0f4f8);
+        }
+        hud_text(16, 56 + scene_count * 22 + 12, pass == 0 ?
+                 "PHOTOGRAPH, THEN PRESS A BUTTON FOR PRESORT" :
+                 "TIMES IN MS. PHOTOGRAPH, THEN PRESS A BUTTON", 0xff90c0ff);
+        pvr_list_finish();
+        pvr_list_begin(PVR_LIST_PT_POLY);
+        pvr_list_finish();
+        pvr_list_begin(PVR_LIST_TR_POLY);
+        pvr_list_finish();
+        pvr_scene_finish();
+    }
+    pvr_set_bg_color(SCENE_BG);
+}
+
+/* Something essential failed: say so on screen, forever. */
+static void fatal_screen(const char *msg) {
+    printf("FATAL: %s\n", msg);
+    pvr_set_bg_color(TITLE_BG);
+    for(;;) {
+        pvr_wait_ready();
+        pvr_scene_begin();
+        pvr_list_begin(PVR_LIST_OP_POLY);
+        pvr_prim(&hud_hdr, sizeof(hud_hdr));
+        hud_text_centred(200, "DCSPLAT CANNOT START", 0xffffc83d);
+        hud_text_centred(230, msg, 0xffff6060);
+        hud_text_centred(260, title_url, 0xfff0f4f8);
+        pvr_list_finish();
+        pvr_list_begin(PVR_LIST_PT_POLY);
+        pvr_list_finish();
+        pvr_list_begin(PVR_LIST_TR_POLY);
+        pvr_list_finish();
+        pvr_scene_finish();
+    }
 }
 
 #ifdef DCSPLAT_SHOTS
@@ -2123,23 +2391,30 @@ int main(int argc, char **argv) {
     sort_recs = memalign(32, MAX_SPLATS * sizeof(sorted_splat_t));
     sort_keys = malloc(MAX_SPLATS * sizeof(uint16_t));
     sort_order = malloc(MAX_SPLATS * sizeof(uint16_t));
-    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order) {
-        printf("out of memory for splats\n");
-        return 1;
-    }
+    setup_pvr();                            /* first, so problems can be shown on screen */
+    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order)
+        fatal_screen("OUT OF MEMORY");
     find_scenes();
-    if(!scene_count) {
-        printf("no scenes found\n");
-        return 1;
-    }
+    if(!scene_count)
+        fatal_screen("NO SCENES FOUND ON CD OR ROMDISK");
     scene_index = -1;
     change_scene(+1);
+    if(scene_index < 0)
+        fatal_screen("NO SCENE WOULD LOAD");
+    for(int i = 0; i < scene_count; i++) {   /* short names for the benchmark table */
+        const char *n = strrchr(scene_paths[i], '/');
+        n = n ? n + 1 : scene_paths[i];
+        if(n[0] >= '0' && n[0] <= '9' && n[1] >= '0' && n[1] <= '9' && n[2] == '-')
+            n += 3;
+        snprintf(bench_names[i], sizeof(bench_names[i]), "%.12s", n);
+        char *dot = strrchr(bench_names[i], '.');
+        if(dot) *dot = 0;
+        for(char *c = bench_names[i]; *c; c++)
+            if(*c >= 'a' && *c <= 'z') *c -= 32;
+    }
     trans_state = TRANS_IN;                 /* open by scanning in the first scene */
     trans_in_s = 1.4f;
     last_input_ms = timer_ms_gettime64();
-    if(scene_index < 0)
-        return 1;
-    setup_pvr();
     music_load();
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
@@ -2160,6 +2435,13 @@ int main(int argc, char **argv) {
         cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
         static int held = 1;                 /* ignore a button still held from boot */
         int any = st && st->buttons;
+#ifdef DCSPLAT_AUTOBENCH
+        if(t > 1.0f) { bench_start(); break; }   /* test build: straight into the benchmark */
+#endif
+        if(any && !held && t > 0.5f && (st->buttons & CONT_Y)) {
+            bench_start();                  /* Y on the title: run the benchmark */
+            break;
+        }
         if((any && !held && t > 0.5f) || t > TITLE_SECONDS)
             break;
         held = any;
@@ -2171,8 +2453,10 @@ int main(int argc, char **argv) {
         pvr_scene_finish();
     }
     pvr_set_bg_color(SCENE_BG);  /* the scenes' near-black */
-    trans_state = TRANS_IN;
-    trans_t = 0.0f;
+    if(!bench_on) {
+        trans_state = TRANS_IN;
+        trans_t = 0.0f;
+    }
     last_input_ms = prev_ms = timer_ms_gettime64();
     music_start();                          /* fades in as the first scene scans in */
 #else
@@ -2190,7 +2474,7 @@ int main(int argc, char **argv) {
 #endif
 
     for(;;) {
-        if(handle_input())
+        if(!bench_on && handle_input())
             break;
 
         uint64_t now_ms = timer_ms_gettime64();
@@ -2199,7 +2483,7 @@ int main(int argc, char **argv) {
         prev_ms = now_ms;
         if(dt > 0.1f) dt = 0.1f;            /* after a scene load */
 
-        if(director_on && director_update(dt, now) &&
+        if(!bench_on && director_on && director_update(dt, now) &&
            now_ms - last_input_ms > ATTRACT_MS) {
             request_scene(+1, 0);           /* attract mode: one shot loop per scene */
         }
@@ -2207,6 +2491,11 @@ int main(int argc, char **argv) {
         light_update(now);
         watermark_time = now;
         music_update(dt);
+#ifdef DCSPLAT_MUSICTEST
+        { static int done; if(!done && now > 20.0f) { done = 1; music_switch_variant();
+              printf("MUSICTEST switched to %c (B %s)\n", music_variant ? 'B' : 'A',
+                     music_enc[1] ? "present" : "missing"); } }
+#endif
 #ifdef DCSPLAT_SHOTS
         if(shots_update(dt))
             break;
@@ -2239,6 +2528,18 @@ int main(int argc, char **argv) {
         render_splats();
         cpu_ms = (float)(timer_us_gettime64() - t0) / 1000.0f;
         pvr_scene_finish();
+
+        if(bench_on && bench_update(dt, &stats)) {
+            bench_results(bench_cfg);
+            if(bench_next_pass())
+                continue;                   /* pass 2: presort */
+            bench_on = 0;
+            director_on = 1;                /* then on into the normal demo */
+            director_reset();
+            trans_state = TRANS_IN;
+            trans_t = 0.0f;
+            last_input_ms = prev_ms = timer_ms_gettime64();
+        }
 
         if(now_ms - last_print > 2000) {
             last_print = now_ms;

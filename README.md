@@ -101,8 +101,11 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | A | Automatic camera on/off (stick or triggers take over) |
 | B (tap) | On-screen stats on/off |
 | B (hold 1 s) | Music on/off |
-| X | Glass case on/off |
-| Y | Light mode |
+| X (tap) | Glass case on/off |
+| X (hold 1 s) | Splat extent 2.5σ ↔ 2.0σ (about 35% less fill) |
+| Y (tap) | Light mode |
+| Y (hold 1 s) | Music encoding A ↔ B (disc only; see below) |
+| Y on the title screen | Benchmark |
 | Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
 | Start (hold 1 s) | Switch translucency sorting: PowerVR autosort ↔ CPU presort |
 | D-pad left/right | Previous/next scene |
@@ -111,6 +114,19 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | A+B+X+Y+Start | Quit |
 
 With no input, attract mode plays one loop of camera shots per scene and moves on.
+
+### Benchmark
+
+Press Y on the title screen. Every scene is measured from its default camera for 3 seconds, first all of them in PowerVR autosort, then all in CPU presort, with a table after each pass: frame rate, CPU time, PowerVR render time and tile-list overflow. Photograph the tables. The autosort table comes first, so its numbers survive even if presort misbehaves.
+
+## The disc
+
+```sh
+make disc                 # build/dcsplat.cdi (for emulators) and build/dcsplat.iso (for burning)
+tools/burn_disc.sh        # burn a self-booting CD-R with cdrecord (brew install cdrtools)
+```
+
+The disc program carries no romdisk. The scenes, music and textures are files on the CD, read as needed, which frees about 10 MB of RAM. That room carries a second encoding of the music: encoding A suits an AICA decoder without a leak (as Flycast emulates it), and B a decoder that multiplies by 254/256 per sample (as KallistiOS's reference decoder does). Which one the real chip matches is untested, so hold Y on a real console and keep whichever sounds clean. `make disc` uses [mkdcdisc](https://gitlab.com/simulant/mkdcdisc). The burn script writes the standard two-session MIL-CD layout (a silent audio session, then the data at LBA 11702) and checks the position before writing the data. Self-booting CD-Rs need a console with MIL-CD support: PAL consoles have it, and some later US and Japanese units don't.
 
 ## Building
 
@@ -128,7 +144,7 @@ Scenes are defined in [`tools/scenes.json`](tools/scenes.json): source file, con
 
 ### Emulator
 
-Flycast's per-triangle Vulkan renderer (`pvr.rend = 4`) is the one to use. The glass, scan plane and splats are split into small enough pieces that per-triangle sorting looks essentially the same as the hardware's per-pixel sorting. The per-pixel "OIT" renderer is more faithful, but it keeps every layer of every pixel, so in heavy scenes (the Splat Garden, the rooms) it fell to half speed on an M1, and the music then crackles as the emulator falls behind real time. On macOS, Vulkan means MoltenVK, because macOS stops at OpenGL 4.1.
+Flycast's per-triangle Vulkan renderer (`pvr.rend = 4`) is the one to use, except for CPU presort mode, which hangs it. Use the per-pixel renderer (`pvr.rend = 5`) to try presort or the benchmark. The glass, scan plane and splats are split into small enough pieces that per-triangle sorting looks essentially the same as the hardware's per-pixel sorting. The per-pixel "OIT" renderer is more faithful, but it keeps every layer of every pixel, so in heavy scenes (the Splat Garden, the rooms) it fell to half speed on an M1, and the music then crackles as the emulator falls behind real time. On macOS, Vulkan means MoltenVK, because macOS stops at OpenGL 4.1.
 
 ### Screenshots: how these were taken
 

@@ -12,6 +12,11 @@ start as at its end, so encode_loop() encodes the loop twice in a row and
 keeps the second pass, whose starting state is the first pass's end state.
 
 Low nibble first (sample 0 in bits 0-3), as the AICA reads it.
+
+leak=True models a decoder that multiplies its running value by 254/256
+before each sample (truncating towards zero), as KallistiOS's reference
+decoder in wav2adpcm does. Flycast's AICA doesn't; which one matches the
+real chip is an open question, so the demo carries both encodings.
 """
 import numpy as np
 
@@ -28,11 +33,17 @@ def _step(code, prev, quant):
     return rv, quant
 
 
-def encode(pcm, prev=0, quant=127):
+def _leak(prev):
+    return int(prev * 254 / 256)          # C integer division: towards zero
+
+
+def encode(pcm, prev=0, quant=127, leak=False):
     """pcm: int16 array. Returns (codes uint8 array of nibbles, prev, quant)."""
     codes = np.empty(len(pcm), np.uint8)
     pcm = pcm.astype(np.int64).tolist()
     for i, target in enumerate(pcm):
+        if leak:
+            prev = _leak(prev)
         diff = target - prev
         # ideal magnitude index: |diff| ~ (2n + 1) * quant / 8
         n = int(abs(diff) * 8 / quant)
@@ -50,9 +61,11 @@ def encode(pcm, prev=0, quant=127):
     return codes, prev, quant
 
 
-def decode(codes, prev=0, quant=127):
+def decode(codes, prev=0, quant=127, leak=False):
     out = np.empty(len(codes), np.int16)
     for i, c in enumerate(codes.tolist()):
+        if leak:
+            prev = _leak(prev)
         prev, quant = _step(c, prev, quant)
         out[i] = prev
     return out, prev, quant
@@ -65,9 +78,9 @@ def pack(codes):
     return (codes[0::2] | (codes[1::2] << 4)).astype(np.uint8)
 
 
-def encode_loop(pcm):
+def encode_loop(pcm, leak=False):
     """Encode a loop so that the decoder state is continuous across the
     wrap: run it twice and keep the second pass."""
-    _, prev, quant = encode(pcm)
-    codes, prev2, quant2 = encode(pcm, prev, quant)
+    _, prev, quant = encode(pcm, leak=leak)
+    codes, prev2, quant2 = encode(pcm, prev, quant, leak=leak)
     return codes, (prev, quant), (prev2, quant2)

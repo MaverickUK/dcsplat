@@ -47,6 +47,35 @@ romdisk/jingle.adpcm: tools/make_music.py tools/aica_adpcm.py
 
 romdisk.img: romdisk/jingle.adpcm
 
+# ---- Disc ----------------------------------------------------------------
+# A self-booting MIL-CD (.cdi): the program without a romdisk, and the
+# scenes, music (both encodings, see tools/aica_adpcm.py) and textures as
+# files on the CD. `make disc` builds build/dcsplat.cdi and build/dcsplat.iso
+# (the data track, for burning with tools/burn_disc.sh).
+DISC_DIR = build/disc
+MKDCDISC ?= $(HOME)/dreamcast-sdk/mkdcdisc/builddir/mkdcdisc
+DISC_FILES = romdisk/logo.tex romdisk/music.adpcm romdisk/jingle.adpcm \
+             build/musicb.adpcm build/jingleb.adpcm
+
+build/musicb.adpcm: tools/make_music.py tools/aica_adpcm.py
+	mkdir -p build
+	python3 tools/make_music.py --leak --adpcm $@
+
+build/jingleb.adpcm: tools/make_music.py tools/aica_adpcm.py
+	mkdir -p build
+	python3 tools/make_music.py --leak --jingle $@
+
+dcsplat-cd.elf: src/main.o
+	kos-cc -o $@ src/main.o
+
+disc: dcsplat-cd.elf $(DISC_FILES)
+	rm -rf $(DISC_DIR)
+	mkdir -p $(DISC_DIR)/scenes
+	cp romdisk/*.gsp $(DISC_DIR)/scenes/
+	cp $(DISC_FILES) $(DISC_DIR)/
+	$(MKDCDISC) -e dcsplat-cd.elf -D $(DISC_DIR) -n DCSPLAT -a MAVERICKUK \
+	    -o build/dcsplat.cdi -I -N --allow-overwrite
+
 clean: rm-elf
 	-rm -f $(OBJS) romdisk.img romdisk_tmp.c romdisk/logo.tex romdisk/music.adpcm romdisk/jingle.adpcm
 	-rm -rf build
@@ -60,4 +89,4 @@ $(TARGET): $(OBJS)
 run: $(TARGET)
 	$(FLYCAST) $(CURDIR)/$(TARGET)
 
-.PHONY: all scenes clean rm-elf run
+.PHONY: all scenes clean rm-elf run disc

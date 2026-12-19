@@ -214,6 +214,8 @@ def main():
     ap.add_argument("--adpcm", help="AICA ADPCM output: left channel, then right")
     ap.add_argument("--wav", help="16-bit WAV of the loop as composed")
     ap.add_argument("--as-played", help="16-bit WAV of the ADPCM decoded, as the AICA plays it")
+    ap.add_argument("--leak", action="store_true",
+                    help="encode for a leaky decoder (x254/256 per sample), see aica_adpcm.py")
     ap.add_argument("--seconds", type=float, default=64.0)
     ap.add_argument("--jingle", help="title jingle as AICA ADPCM, 22.05 kHz, left then right")
     ap.add_argument("--jingle-wav", help="16-bit WAV of the jingle")
@@ -227,7 +229,7 @@ def main():
         if args.jingle:
             with open(args.jingle, "wb") as f:
                 for ch in range(2):
-                    codes, _, _ = ad.encode(pcm[:, ch])   # from the decoder's reset state
+                    codes, _, _ = ad.encode(pcm[:, ch], leak=args.leak)   # from the reset state
                     f.write(ad.pack(codes).tobytes())
         print(f"jingle: {len(pcm) / SR:.2f} s, {len(pcm)} samples")
         if not (args.adpcm or args.wav or args.as_played):
@@ -242,11 +244,11 @@ def main():
         import aica_adpcm as ad
         chans, played = [], []
         for ch in range(2):
-            codes, start, end = ad.encode_loop(pcm[:, ch])
+            codes, start, end = ad.encode_loop(pcm[:, ch], leak=args.leak)
             assert start == end or abs(start[0] - end[0]) < 64, (start, end)
             chans.append(ad.pack(codes))
             # play it as the AICA would: twice through, from the loop's own start state
-            dec, _, _ = ad.decode(np.concatenate([codes, codes]), *start)
+            dec, _, _ = ad.decode(np.concatenate([codes, codes]), *start, leak=args.leak)
             played.append(dec)
             err = dec[: len(codes)].astype(float) - pcm[:, ch]
             seam = np.abs(np.diff(dec[len(codes) - 4: len(codes) + 4].astype(float))).max()

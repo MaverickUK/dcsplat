@@ -1,0 +1,46 @@
+#!/bin/bash
+# Burn build/dcsplat.iso (from `make disc`) to a blank CD-R as a self-booting
+# Dreamcast MIL-CD, with cdrecord (Homebrew: brew install cdrtools).
+#
+#   tools/burn_disc.sh            burn at 8x on the first CD writer found
+#   SPEED=4 tools/burn_disc.sh    slower: often more reliable on Dreamcasts
+#
+# Standard two-session layout: session 1 is a short silent audio track,
+# session 2 the data track (with the IP.BIN boot sector) starting at
+# LBA 11702, which is where mkdcdisc built the ISO to sit.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ISO=build/dcsplat.iso
+SPEED=${SPEED:-8}
+EXPECT_MSINFO="0,11702"
+
+[ -f "$ISO" ] || { echo "No $ISO: run 'make disc' first." >&2; exit 1; }
+command -v cdrecord >/dev/null || { echo "cdrecord not found: brew install cdrtools" >&2; exit 1; }
+
+# On macOS cdrecord talks to CD writers through IOKit.
+DEV=${DEV:-IOCompactDiscServices}
+echo "Using writer: $DEV"
+cdrecord dev="$DEV" -inq || { echo "No CD writer answered. Is the drive plugged in?" >&2; exit 1; }
+
+echo
+echo "This writes $ISO to the blank CD-R in the drive (two sessions). Ctrl-C now to stop."
+read -r -p "Press Return to burn at ${SPEED}x... "
+
+mkdir -p build
+dd if=/dev/zero bs=2352 count=300 of=build/audio.raw 2>/dev/null   # 4 s of silence
+
+echo "Session 1: audio track"
+cdrecord dev="$DEV" -v speed="$SPEED" -multi -audio build/audio.raw
+
+MSINFO=$(cdrecord dev="$DEV" -msinfo)
+echo "Next session starts at: $MSINFO"
+if [ "$MSINFO" != "$EXPECT_MSINFO" ]; then
+    echo "Expected $EXPECT_MSINFO. The data track would land in the wrong place;" >&2
+    echo "stopping before session 2 (this disc is spoiled, sorry)." >&2
+    exit 1
+fi
+
+echo "Session 2: data track"
+cdrecord dev="$DEV" -v speed="$SPEED" -eject -xa "$ISO"
+echo "Done. Put the disc in the Dreamcast."
