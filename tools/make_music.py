@@ -211,23 +211,21 @@ def main():
     ap.add_argument("--wav", help="16-bit WAV of the loop as composed")
     ap.add_argument("--as-played", help="16-bit WAV of the ADPCM decoded, as the AICA plays it")
     ap.add_argument("--seconds", type=float, default=64.0)
-    ap.add_argument("--jingle", help="title jingle as AICA ADPCM, 16 kHz, left then right")
-    ap.add_argument("--jingle-wav", help="16-bit WAV of the jingle at 16 kHz")
+    ap.add_argument("--jingle", help="title jingle as AICA ADPCM, 22.05 kHz, left then right")
+    ap.add_argument("--jingle-wav", help="16-bit WAV of the jingle")
     args = ap.parse_args()
     if args.jingle or args.jingle_wav:
         import aica_adpcm as ad
-        j = resample(compose_jingle(), SR, 16000)
-        j *= 0.45 / np.abs(j).max()
+        j = compose_jingle()
         if args.jingle_wav:
-            write_wav(args.jingle_wav, j, 16000)
+            write_wav(args.jingle_wav, j)
         pcm = np.clip(np.rint(j * 32767), -32768, 32767).astype(np.int16)
-        assert len(pcm) <= 65534, "an AICA voice plays at most 65534 samples"
         if args.jingle:
             with open(args.jingle, "wb") as f:
                 for ch in range(2):
                     codes, _, _ = ad.encode(pcm[:, ch])   # from the decoder's reset state
                     f.write(ad.pack(codes).tobytes())
-        print(f"jingle: {len(pcm) / 16000:.2f} s at 16 kHz, {len(pcm)} samples")
+        print(f"jingle: {len(pcm) / SR:.2f} s, {len(pcm)} samples")
         if not (args.adpcm or args.wav or args.as_played):
             return
     loop = compose(args.seconds)

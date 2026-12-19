@@ -40,7 +40,7 @@ romdisk/music.adpcm: tools/make_music.py tools/aica_adpcm.py
 
 romdisk.img: romdisk/music.adpcm
 
-# The title jingle: 3.8 s of 16 kHz stereo AICA ADPCM, a one-shot effect.
+# The title jingle: 3.8 s of AICA ADPCM, played through the music stream.
 romdisk/jingle.adpcm: tools/make_music.py tools/aica_adpcm.py
 	mkdir -p build
 	python3 tools/make_music.py --jingle $@ --jingle-wav build/jingle.wav

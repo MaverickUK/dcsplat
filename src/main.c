@@ -24,7 +24,6 @@
 #include <dirent.h>
 #include <dc/sound/sound.h>
 #include <dc/sound/stream.h>
-#include <dc/sound/sfxmgr.h>
 #include <dc/spu.h>
 
 #define SCREEN_W 640.0f
@@ -1829,13 +1828,42 @@ static size_t music_half, music_pos;      /* bytes per channel, play position */
 static uint32_t music_streamed;           /* bytes fed per channel, for the log */
 static int music_on = 1, music_playing, music_sent = -1;
 static float music_fade;                  /* 0..1 */
-static sfxhnd_t jingle;
+/* The stream plays the title jingle once, then near-silence, then the loop. */
+enum { SRC_JINGLE, SRC_SILENCE, SRC_MUSIC };
+static int music_src = SRC_MUSIC;
+static const uint8_t *jingle_data;
+static size_t jingle_half, jingle_pos;
+#define JINGLE_VOL 190
 
 /* Direct stream callback: copy the next `req` bytes of each channel into the
    AICA-side buffers. */
 static size_t music_fill(snd_stream_hnd_t hnd, uintptr_t left, uintptr_t right, size_t req) {
     (void)hnd;
     size_t done = 0;
+    /* ADPCM silence: codes 0 and 8 alternating (up a step, down a step)
+       settle at about -70 dB; a run of zero codes would drift upwards. */
+    static uint8_t quiet[1024] __attribute__((aligned(4)));
+    if(!quiet[0])
+        memset(quiet, 0x80, sizeof(quiet));
+    while(done < req && music_src != SRC_MUSIC) {
+        size_t n = req - done;
+        if(music_src == SRC_JINGLE) {
+            if(n > jingle_half - jingle_pos)
+                n = jingle_half - jingle_pos;
+            spu_memload(left + done, jingle_data + jingle_pos, n);
+            spu_memload(right + done, jingle_data + jingle_half + jingle_pos, n);
+            jingle_pos += n;
+            if(jingle_pos >= jingle_half)
+                music_src = SRC_SILENCE;
+        }
+        else {
+            if(n > sizeof(quiet))
+                n = sizeof(quiet);
+            spu_memload(left + done, quiet, n);
+            spu_memload(right + done, quiet, n);
+        }
+        done += n;
+    }
     while(done < req) {
         size_t n = req - done;
         if(n > music_half - music_pos)
@@ -1864,12 +1892,11 @@ static void music_load(void) {
         music_data = NULL;
         return;
     }
-    /* the title jingle: a one-shot sound effect, 3.8 s of 16 kHz stereo
-       ADPCM (an AICA voice plays at most 65534 samples) */
+    /* the title jingle: 3.8 s of the same ADPCM, played through the stream */
     file_t jf = fs_open("/rd/jingle.adpcm", O_RDONLY);
     if(jf >= 0) {
-        jingle = snd_sfx_load_fd(jf, fs_total(jf), 16000, 4, 2);
-        fs_close(jf);
+        jingle_half = fs_total(jf) / 2;
+        jingle_data = fs_mmap(jf);
     }
     music_stream = snd_stream_alloc(NULL, SND_STREAM_BUFFER_MAX_ADPCM);
     if(music_stream == SND_STREAM_INVALID) {
@@ -1879,17 +1906,32 @@ static void music_load(void) {
     snd_stream_set_callback_direct(music_stream, music_fill);
 }
 
+/* Title: start the stream on the jingle. */
 static void __attribute__((unused)) jingle_play(void) {
-    if(jingle)
-        snd_sfx_play(jingle, 200, 128);
-}
-
-static void __attribute__((unused)) music_start(void) {   /* unused in the screenshot build */
-    if(!music_data || music_playing)
+    if(!music_data || !jingle_data || music_playing)
         return;
-    snd_stream_volume(music_stream, 0);   /* fades in from silence */
+    music_src = SRC_JINGLE;
+    jingle_pos = 0;
+    snd_stream_volume(music_stream, JINGLE_VOL);
     snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
     music_playing = 1;
+}
+
+/* After the title: switch the stream to the loop (or start it), fading in
+   from silence. The volume is 0 at the switch, so the change of source and
+   decoder state can't be heard. (Both unused in the screenshot build.) */
+static void __attribute__((unused)) music_start(void) {
+    if(!music_data)
+        return;
+    snd_stream_volume(music_stream, 0);
+    music_sent = 0;
+    music_fade = 0.0f;
+    music_pos = 0;
+    music_src = SRC_MUSIC;
+    if(!music_playing) {
+        snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
+        music_playing = 1;
+    }
 }
 
 /* Keep the stream fed and fade towards on/off: in over 4 s, out over 1 s. */
@@ -2121,6 +2163,8 @@ int main(int argc, char **argv) {
         if((any && !held && t > 0.5f) || t > TITLE_SECONDS)
             break;
         held = any;
+        if(music_playing)
+            snd_stream_poll(music_stream);  /* keep the jingle fed */
         pvr_wait_ready();
         pvr_scene_begin();
         render_title(t);
