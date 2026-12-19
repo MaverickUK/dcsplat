@@ -26,6 +26,15 @@
 #include <dc/sound/stream.h>
 #include <dc/spu.h>
 
+/* Diagnostic build (-DDCSPLAT_DIAG): progress checkpoints printed to the
+   screen through KOS's framebuffer console, to find where start-up stalls on
+   real hardware. They stay visible until the first frame is fully drawn. */
+#ifdef DCSPLAT_DIAG
+#define DIAG(...) do { printf(__VA_ARGS__); printf("\n"); } while(0)
+#else
+#define DIAG(...) do { } while(0)
+#endif
+
 #define SCREEN_W 640.0f
 #define SCREEN_H 480.0f
 #define MAX_SPLATS 16000
@@ -639,7 +648,9 @@ static void setup_pvr(void) {
         .vertex_buf_size = MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024,
         .opb_overflow_count = 20,             /* hot tiles hold thousands of splats */
     };
+    DIAG("pvr_init");
     pvr_init(&params);
+    DIAG("pvr_init done");
     pvr_set_bg_color(SCENE_BG);
 
     make_gauss_texture();
@@ -677,6 +688,7 @@ static void setup_pvr(void) {
     cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
     pvr_poly_compile(&case_tr_hdr, &cxt);
 
+    DIAG("marble textures");
     make_marble_textures();
     pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_BUMP | PVR_TXRFMT_TWIDDLED,
                      MARBLE, MARBLE, marble_bump, PVR_FILTER_NONE);
@@ -2381,24 +2393,36 @@ static int shots_update(float dt) {
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
 
+#ifdef DCSPLAT_DIAG
+    dbgio_dev_select("fb");
+    DIAG("DCSPLAT DIAGNOSTIC BUILD");
+    DIAG("cable %d, video mode %dx%d", vid_check_cable(), vid_mode ? vid_mode->width : -1,
+         vid_mode ? vid_mode->height : -1);
+#endif
 #ifdef DCSPLAT_SHOTS
     /* screenshots go out over serial: run the SCIF at its fastest */
     scif_set_parameters(1562500, 1);
     scif_init();
 #endif
+    DIAG("allocating");
     splats = memalign(32, MAX_SPLATS * sizeof(splat_t));
     lit_cols = memalign(32, MAX_SPLATS * sizeof(uint32_t));
     sort_recs = memalign(32, MAX_SPLATS * sizeof(sorted_splat_t));
     sort_keys = malloc(MAX_SPLATS * sizeof(uint16_t));
     sort_order = malloc(MAX_SPLATS * sizeof(uint16_t));
+    DIAG("setup_pvr");
     setup_pvr();                            /* first, so problems can be shown on screen */
+    DIAG("pvr ready, vram free %lu KB", (unsigned long)(pvr_mem_available() / 1024));
     if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order)
         fatal_screen("OUT OF MEMORY");
+    DIAG("find_scenes");
     find_scenes();
+    DIAG("found %d scenes", scene_count);
     if(!scene_count)
         fatal_screen("NO SCENES FOUND ON CD OR ROMDISK");
     scene_index = -1;
     change_scene(+1);
+    DIAG("scene loaded: %d", scene_index);
     if(scene_index < 0)
         fatal_screen("NO SCENE WOULD LOAD");
     for(int i = 0; i < scene_count; i++) {   /* short names for the benchmark table */
@@ -2415,7 +2439,9 @@ int main(int argc, char **argv) {
     trans_state = TRANS_IN;                 /* open by scanning in the first scene */
     trans_in_s = 1.4f;
     last_input_ms = timer_ms_gettime64();
+    DIAG("music_load");
     music_load();
+    DIAG("music %s, jingle %s", music_data ? "ok" : "none", jingle_data ? "ok" : "none");
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
            "Dpad L/R=scene Dpad U/D=splat count Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
@@ -2428,7 +2454,9 @@ int main(int argc, char **argv) {
        button is pressed or TITLE_SECONDS pass. Then the first scene scans in.
        A dark slate background so the text and its shadow read clearly. */
     pvr_set_bg_color(TITLE_BG);
+    DIAG("jingle_play");
     jingle_play();
+    DIAG("title loop");
     for(;;) {
         float t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f;
         maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
@@ -2447,10 +2475,17 @@ int main(int argc, char **argv) {
         held = any;
         if(music_playing)
             snd_stream_poll(music_stream);  /* keep the jingle fed */
+        static int tf;
+        if(tf < 3) DIAG("frame %d: wait_ready", tf);
         pvr_wait_ready();
+        if(tf < 3) DIAG("frame %d: scene_begin", tf);
         pvr_scene_begin();
+        if(tf < 3) DIAG("frame %d: render_title", tf);
         render_title(t);
+        if(tf < 3) DIAG("frame %d: scene_finish", tf);
         pvr_scene_finish();
+        if(tf < 3) DIAG("frame %d: done", tf);
+        tf++;
     }
     pvr_set_bg_color(SCENE_BG);  /* the scenes' near-black */
     if(!bench_on) {
