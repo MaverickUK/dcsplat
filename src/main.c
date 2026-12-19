@@ -22,6 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <dc/sound/sound.h>
+#include <dc/sound/stream.h>
+#include <dc/spu.h>
 
 #define SCREEN_W 640.0f
 #define SCREEN_H 480.0f
@@ -1616,9 +1619,10 @@ static void render_title(float t) {
     pvr_prim(&hud_hdr, sizeof(hud_hdr));
     if(t > 0.6f) {
         hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xff90a0b0);
-        hud_text_centred(360, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xffd0d8e0);
-        hud_text_centred(378, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xffd0d8e0);
-        hud_text_centred(410, title_url, 0xffffc83d);
+        hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xffd0d8e0);
+        hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xffd0d8e0);
+        hud_text_centred(388, "HOLD B MUSIC  HOLD START SORTING", 0xffd0d8e0);
+        hud_text_centred(416, title_url, 0xffffc83d);
         if(((int)(t * 2.0f)) & 1)
             hud_text_centred(446, "PRESS START", 0xffffffff);
     }
@@ -1804,6 +1808,86 @@ static void light_update(float now) {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Ambient music: a 64 s stereo loop of AICA 4-bit ADPCM (tools/make_music.py). */
+/* An AICA voice can only loop 65535 samples (~3 s), so it is streamed: the  */
+/* AICA plays a small double buffer in sound RAM and the SH-4 refills it    */
+/* (~22 KB/s) straight from the romdisk, wrapping at the loop point.        */
+/* ------------------------------------------------------------------------ */
+
+#define MUSIC_RATE 22050
+#define MUSIC_VOL 150                     /* 0..255 at full fade */
+static snd_stream_hnd_t music_stream = SND_STREAM_INVALID;
+static const uint8_t *music_data;         /* left channel, then right channel */
+static size_t music_half, music_pos;      /* bytes per channel, play position */
+static uint32_t music_streamed;           /* bytes fed per channel, for the log */
+static int music_on = 1, music_playing, music_sent = -1;
+static float music_fade;                  /* 0..1 */
+
+/* Direct stream callback: copy the next `req` bytes of each channel into the
+   AICA-side buffers. */
+static size_t music_fill(snd_stream_hnd_t hnd, uintptr_t left, uintptr_t right, size_t req) {
+    (void)hnd;
+    size_t done = 0;
+    while(done < req) {
+        size_t n = req - done;
+        if(n > music_half - music_pos)
+            n = music_half - music_pos;
+        spu_memload(left + done, music_data + music_pos, n);
+        spu_memload(right + done, music_data + music_half + music_pos, n);
+        done += n;
+        music_pos += n;
+        if(music_pos >= music_half)
+            music_pos = 0;                    /* seamless: the loop is periodic */
+    }
+    music_streamed += req;
+    return req;
+}
+
+static void music_load(void) {
+    file_t fd = fs_open("/rd/music.adpcm", O_RDONLY);
+    if(fd < 0) {
+        printf("music.adpcm missing\n");
+        return;
+    }
+    music_half = fs_total(fd) / 2;
+    music_data = fs_mmap(fd);             /* romdisk: a pointer into the image, no copy */
+    if(!music_data || snd_stream_init() < 0) {
+        printf("music: no stream\n");
+        music_data = NULL;
+        return;
+    }
+    music_stream = snd_stream_alloc(NULL, SND_STREAM_BUFFER_MAX_ADPCM);
+    if(music_stream == SND_STREAM_INVALID) {
+        music_data = NULL;
+        return;
+    }
+    snd_stream_set_callback_direct(music_stream, music_fill);
+}
+
+static void music_start(void) {
+    if(!music_data || music_playing)
+        return;
+    snd_stream_volume(music_stream, 0);   /* fades in from silence */
+    snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
+    music_playing = 1;
+}
+
+/* Keep the stream fed and fade towards on/off: in over 4 s, out over 1 s. */
+static void music_update(float dt) {
+    if(!music_playing)
+        return;
+    snd_stream_poll(music_stream);
+    float target = music_on ? 1.0f : 0.0f;
+    if(music_fade < target) music_fade = fminf(target, music_fade + dt / 4.0f);
+    else if(music_fade > target) music_fade = fmaxf(target, music_fade - dt);
+    int vol = (int)(MUSIC_VOL * music_fade * music_fade);   /* gentle, roughly perceptual */
+    if(vol != music_sent) {
+        snd_stream_volume(music_stream, vol);
+        music_sent = vol;
+    }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Input                                                                     */
 /* ------------------------------------------------------------------------ */
 
@@ -1833,7 +1917,20 @@ static int handle_input(void) {
         director_on = !director_on;
         if(director_on) director_reset();  /* carry on from where the camera is */
     }
-    if(pressed & CONT_B) show_hud = !show_hud;
+    /* B: tap for the HUD, hold for a second to switch the music on/off */
+    {
+        static uint64_t b_down;
+        static int b_used, b_held;
+        uint64_t t = timer_ms_gettime64();
+        if(pressed & CONT_B) { b_down = t; b_used = 0; }
+        if((now & CONT_B) && !b_used && t - b_down > 900) {
+            music_on = !music_on;
+            b_used = 1;
+        }
+        if(!(now & CONT_B) && b_held && !b_used)
+            show_hud = !show_hud;
+        b_held = (now & CONT_B) != 0;
+    }
     if(pressed & CONT_X) show_case = !show_case;
     /* Start: tap for splat size, hold for a second to switch the sort mode */
     {
@@ -1981,6 +2078,7 @@ int main(int argc, char **argv) {
     if(scene_index < 0)
         return 1;
     setup_pvr();
+    music_load();
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
            "Dpad L/R=scene Dpad U/D=splat count Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
@@ -2008,6 +2106,7 @@ int main(int argc, char **argv) {
     trans_state = TRANS_IN;
     trans_t = 0.0f;
     last_input_ms = prev_ms = timer_ms_gettime64();
+    music_start();                          /* fades in as the first scene scans in */
 #else
     /* screenshot tour: grab the title screen first */
     for(float t = 0.0f; t < 2.6f; t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f) {
@@ -2037,6 +2136,7 @@ int main(int argc, char **argv) {
         transition_update(dt);
         light_update(now);
         watermark_time = now;
+        music_update(dt);
 #ifdef DCSPLAT_SHOTS
         if(shots_update(dt))
             break;
@@ -2073,13 +2173,13 @@ int main(int argc, char **argv) {
         if(now_ms - last_print > 2000) {
             last_print = now_ms;
             printf("fps %.1f  splats %d/%d  cpu %.2f ms  gpu %.2f ms  "
-                   "opb %dK (max %dK)  light %s  shot %s  sort %s\n",
+                   "opb %dK (max %dK)  light %s  shot %s  sort %s  music %luK\n",
                    (double)stats.frame_rate, last_drawn, draw_count, (double)cpu_ms,
                    (double)(stats.rnd_last_time / 1000) / 1000.0,
                    (int)(stats.opb_overflow_used / 1024),
                    (int)(stats.opb_overflow_used_max / 1024),
                    light_names[light_mode], director_on ? director_shot_name() : "MANUAL",
-                   sort_mode ? "cpu" : "pvr");
+                   sort_mode ? "cpu" : "pvr", (unsigned long)(music_streamed / 1024));
         }
     }
 

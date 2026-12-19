@@ -77,6 +77,7 @@ The PowerVR does the rest, including all the sorting.
 - **Plinth:** a chamfered octagonal prism of procedural marble, using the PowerVR2's **hardware bump mapping**. A bump pass encodes the light direction per vertex in the offset colour, then a colour pass multiplies the marble on top.
 - **Plaques:** two raised brass plaques, front and back, engraved with the scene's title. Their texture and bump map are generated at scene load.
 - **Scan-line transitions:** the old scene dissolves top-down under a glowing scan plane, the next one loads while the screen is empty, then it builds up again from the bottom. The splat loop is compiled with and without the scan test, so normal frames pay nothing for it.
+- **Ambient music:** an original 64-second loop, composed and synthesised by [`tools/make_music.py`](tools/make_music.py): a four-chord cycle in D with detuned pads, FM bells and reverb. Every oscillator is rounded to a whole number of cycles per loop and the reverb is a circular convolution, so the loop is seamless. It's stored as AICA 4-bit ADPCM (1.4 MB) and streamed by the sound chip. One AICA voice can only loop about 3 seconds, so the SH-4 refills a small sound-RAM buffer straight from the romdisk, at about 22 KB/s.
 - **Camera director:** five shots (wide orbit, push in, crane up, low sweep, pull back), eased together with a slight handheld sway. Rooms keep the camera inside the walls, and cases keep it outside the glass.
 
 ## Performance
@@ -97,7 +98,8 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | Button | Action |
 |---|---|
 | A | Automatic camera on/off (stick or triggers take over) |
-| B | On-screen stats on/off |
+| B (tap) | On-screen stats on/off |
+| B (hold 1 s) | Music on/off |
 | X | Glass case on/off |
 | Y | Light mode |
 | Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
