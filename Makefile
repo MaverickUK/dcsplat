@@ -31,12 +31,12 @@ romdisk/logo.tex: tools/make_logo.py
 
 romdisk.img: romdisk/logo.tex
 
-# The ambient music loop: composed by tools/make_music.py (about a minute),
-# then converted to headerless AICA 4-bit ADPCM, left channel then right.
-romdisk/music.adpcm: tools/make_music.py
+# The ambient music loop: composed by tools/make_music.py and encoded by
+# tools/aica_adpcm.py (closed-loop AICA ADPCM, state-continuous across the
+# loop seam), left channel then right. Takes about two minutes.
+romdisk/music.adpcm: tools/make_music.py tools/aica_adpcm.py
 	mkdir -p build
-	python3 tools/make_music.py build/music.wav
-	$(KOS_BASE)/utils/wav2adpcm/wav2adpcm -n -t build/music.wav $@
+	python3 tools/make_music.py --adpcm $@ --wav build/music.wav --as-played build/music-as-played.wav
 
 romdisk.img: romdisk/music.adpcm
 

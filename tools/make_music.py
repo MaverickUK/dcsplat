@@ -3,12 +3,14 @@
 Compose dcsplat's ambient background loop (original, procedurally
 synthesised) and write it as a 16-bit stereo WAV for wav2adpcm.
 
-    python3 tools/make_music.py romdisk/music.wav [--seconds 64]
+    python3 tools/make_music.py --adpcm romdisk/music.adpcm [--wav build/music.wav]
+                                [--as-played build/music-as-played.wav] [--seconds 64]
 
 A four-chord cycle in D (Dmaj9, Bm11, Gmaj7#11, Asus2), 16 s per chord with
-long crossfades: detuned, band-limited saw pads whose brightness breathes
-slowly, a soft sine sub, sparse FM bells from D major pentatonic, and a long
-convolution reverb. Everything is exactly periodic over the loop: each
+long crossfades: dark, detuned, band-limited saw pads whose brightness breathes
+slowly, a soft sine sub, a few quiet, slow-attack bell tones from D major
+pentatonic, and a long convolution reverb. Kept calm and well below full
+scale: no sharp attacks, nothing that jumps out, headroom for the codec. Everything is exactly periodic over the loop: each
 oscillator's frequency is rounded (by at most 1/(2 * loop) Hz) to a whole
 number of cycles per loop, bells wrap around the end, and the reverb is a
 circular convolution, i.e. the steady state of the looping signal. So the
@@ -27,7 +29,7 @@ CHORDS = [  # MIDI notes
     [43, 50, 59, 66, 73],   # Gmaj7#11
     [45, 52, 59, 64, 69],   # Asus2
 ]
-PENTATONIC = [74, 76, 78, 81, 83, 86, 88, 90, 93]  # D major pentatonic, D5..A6
+PENTATONIC = [62, 64, 66, 69, 71, 74, 76, 78, 81]  # D major pentatonic, D4..A5
 
 
 LOOP = 64.0
@@ -82,11 +84,11 @@ def pad_note(f, n, rng, cutoff):
 
 
 def bell(f, n_len, rng):
-    """FM bell: modulator at 3.5x, index and amplitude decaying."""
+    """Soft FM tone: modulator at 2x, a little shimmer, slow 80 ms attack."""
     t = np.arange(n_len) / SR
-    index = 2.2 * np.exp(-t / 0.6)
-    amp = np.exp(-t / 2.4) * (1 - np.exp(-t / 0.004))
-    return amp * np.sin(2 * np.pi * f * t + index * np.sin(2 * np.pi * 3.5 * f * t))
+    index = 0.8 * np.exp(-t / 1.2)
+    amp = np.exp(-t / 3.0) * (1 - np.exp(-t / 0.08))
+    return amp * np.sin(2 * np.pi * f * t + index * np.sin(2 * np.pi * 2.0 * f * t))
 
 
 def reverb_ir(seconds, rng, decay):
@@ -114,21 +116,21 @@ def compose(seconds):
     mix = np.zeros((n, 2))
     envs = chord_envelopes(n, cycle, chord_len, fade=6.0)
     # brightness breathes with a period that divides the loop
-    cutoff = 700 + 500 * (0.5 + 0.5 * np.sin(2 * np.pi * t / (cycle / 2)))
+    cutoff = 420 + 280 * (0.5 + 0.5 * np.sin(2 * np.pi * t / (cycle / 2)))
     for c, notes in enumerate(CHORDS):
         env = envs[c][:, None]
         for i, m in enumerate(notes):
-            level = 0.20 if i == 0 else 0.13
+            level = (0.20, 0.13, 0.11, 0.08, 0.06)[i]        # quieter towards the top
             mix += level * env * pad_note(hz(m), n, rng, cutoff)
-        sub = 0.22 * np.sin(2 * np.pi * periodic(hz(notes[0] - 12)) * t)
+        sub = 0.15 * np.sin(2 * np.pi * periodic(hz(notes[0] - 12)) * t)
         mix += env * sub[:, None] * np.array([0.7, 0.7])
 
     # bells: the same events in every cycle, so the loop repeats exactly
     events = []
     tb = 1.5
     while tb < cycle - 1:
-        events.append((tb, rng.choice(PENTATONIC), rng.uniform(0.2, 0.8), rng.uniform(0.05, 0.11)))
-        tb += rng.uniform(2.0, 4.5)
+        events.append((tb, rng.choice(PENTATONIC), rng.uniform(0.25, 0.75), rng.uniform(0.025, 0.045)))
+        tb += rng.uniform(4.0, 8.0)
     blen = int(6 * SR)
     for tb, m, pan, lvl in events:
         idx = (int(tb * SR) + np.arange(blen)) % n         # tails wrap to the start
@@ -142,10 +144,10 @@ def compose(seconds):
     for ch in range(2):
         spec = np.fft.rfft(mix[:, ch], n) * np.fft.rfft(ir[:, ch], n)
         wet[:, ch] = np.fft.irfft(spec, n)
-    loop = 0.55 * mix + 0.75 * wet
+    loop = 0.5 * mix + 0.8 * wet
 
     loop -= loop.mean(0)
-    loop *= 0.70 / np.abs(loop).max()                      # -3 dBFS peak
+    loop *= 0.45 / np.abs(loop).max()                      # -7 dBFS peak: headroom
     return loop
 
 
@@ -160,17 +162,42 @@ def write_wav(path, loop):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("out")
+    ap.add_argument("--adpcm", help="AICA ADPCM output: left channel, then right")
+    ap.add_argument("--wav", help="16-bit WAV of the loop as composed")
+    ap.add_argument("--as-played", help="16-bit WAV of the ADPCM decoded, as the AICA plays it")
     ap.add_argument("--seconds", type=float, default=64.0)
     args = ap.parse_args()
     loop = compose(args.seconds)
-    write_wav(args.out, loop)
-    # compare the step across the seam with the typical sample-to-sample step
-    seam = np.abs(loop[0] - loop[-1]).max()
-    typical = np.abs(np.diff(loop, axis=0)).max()
-    print(f"wrote {args.out}: {len(loop) / SR:.1f} s, peak {np.abs(loop).max():.2f}, "
-          f"rms {np.sqrt((loop ** 2).mean()):.3f}, seam step {seam:.4f} "
-          f"(largest step inside the loop {typical:.4f})")
+    pcm = np.clip(np.rint(loop * 32767), -32768, 32767).astype(np.int16)
+    print(f"composed {len(loop) / SR:.1f} s: peak {np.abs(loop).max():.2f}, "
+          f"rms {np.sqrt((loop ** 2).mean()):.3f}", flush=True)
+    if args.wav:
+        write_wav(args.wav, loop)
+    if args.adpcm or args.as_played:
+        import aica_adpcm as ad
+        chans, played = [], []
+        for ch in range(2):
+            codes, start, end = ad.encode_loop(pcm[:, ch])
+            assert start == end or abs(start[0] - end[0]) < 64, (start, end)
+            chans.append(ad.pack(codes))
+            # play it as the AICA would: twice through, from the loop's own start state
+            dec, _, _ = ad.decode(np.concatenate([codes, codes]), *start)
+            played.append(dec)
+            err = dec[: len(codes)].astype(float) - pcm[:, ch]
+            seam = np.abs(np.diff(dec[len(codes) - 4: len(codes) + 4].astype(float))).max()
+            print(f"  channel {ch}: ADPCM SNR "
+                  f"{10 * np.log10((pcm[:, ch].astype(float) ** 2).mean() / (err ** 2).mean()):.1f} dB, "
+                  f"state at loop start {start}, end {end}, largest step across the seam {seam:.0f}",
+                  flush=True)
+        if args.adpcm:
+            with open(args.adpcm, "wb") as f:
+                f.write(chans[0].tobytes())
+                f.write(chans[1].tobytes())
+            print(f"wrote {args.adpcm}")
+        if args.as_played:
+            both = np.stack(played, 1).astype(float) / 32767
+            write_wav(args.as_played, both)
+            print(f"wrote {args.as_played} (two passes of the loop)")
 
 
 if __name__ == "__main__":
