@@ -26,6 +26,13 @@ EXPECT_MSINFO="0,11702"
 [ -f "$ISO" ] || { echo "No $ISO: run 'make disc' first." >&2; exit 1; }
 command -v cdrecord >/dev/null || { echo "cdrecord not found: brew install cdrtools" >&2; exit 1; }
 
+# Once a disc has a session, macOS mounts it (as an Audio CD) and holds the
+# drive; release it so cdrecord can open the writer.
+CDDISK=$(drutil status 2>/dev/null | sed -n 's/.*Name: *\(\/dev\/disk[0-9]*\).*/\1/p' | head -1)
+if [ -n "$CDDISK" ]; then
+    diskutil unmountDisk "$CDDISK" >/dev/null 2>&1 || true
+fi
+
 # On macOS cdrecord talks to CD writers through IOKit: IOCompactDiscServices
 # for drives macOS supports, IODVDServices for DVD writers it lists as
 # "Unsupported" (such as the LG GP60NS60).
