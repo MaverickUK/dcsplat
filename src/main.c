@@ -70,6 +70,18 @@ static const char *const light_names[LIGHT_MODES] = {
 static int light_mode = LIGHT_DIFFUSE;
 static uint32_t *lit_cols;                /* cached diffuse colours, see update_lighting() */
 static int lit_phase, lit_valid;
+
+/* Translucency ordering: 0 = PowerVR autosort (per pixel, in hardware),
+   1 = CPU presort (per splat, bucket sort by depth; the PowerVR then blends in
+   submission order). Hold Start to switch: a hardware A/B test. */
+static int sort_mode;
+typedef struct {
+    float sx, sy, iz, ax, ay, bx, by;
+    uint32_t col, spec;
+} sorted_splat_t;                         /* 36 bytes */
+#define SORT_BUCKETS 4096
+static sorted_splat_t *sort_recs;
+static uint16_t *sort_keys, *sort_order;
 static float watermark_time;
 static float light_pos[3];
 static float light_range2;                /* attenuation: range^2 / (range^2 + d^2) */
@@ -254,7 +266,7 @@ static int load_scene(int idx) {
 static void director_reset(void);
 static void apply_fog(void);
 static const char *director_shot_name(void);
-static void draw_glass(void);
+static void draw_glass(int which);
 static void draw_scan_plane(void);
 static void draw_watermark(float t);
 
@@ -789,7 +801,11 @@ static void draw_light_marker(void) {
     emit_round_sprite(hs, sx, sy, iz, r, 0xffffffe0);         /* core */
 }
 
-static inline __attribute__((always_inline)) void render_splats_mode(const int mode, const int scan) {
+static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
+                           uint32_t h2, uint32_t h3);
+
+static inline __attribute__((always_inline)) void render_splats_mode(const int mode, const int scan,
+                                                                     const int presort) {
 
     const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
     const float k = SIGMA_K * size_mul[size_mode];   /* quad half-size in sigmas */
@@ -803,8 +819,11 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
     const float band = scan_band, inv_band = 1.0f / scan_band;
     const uint32_t h0 = hsrc[0], h1 = hsrc[1], h2 = hsrc[2], h3 = hsrc[3];
     int drawn = 0;
+    float izmin = 1e30f, izmax = 0.0f;
 
     pvr_list_begin(PVR_LIST_TR_POLY);
+    if(presort && has_case && show_case)
+        draw_glass(1);                               /* panes behind the object first */
 
     const splat_t *s = splats;
     for(int i = 0; i < draw_count; i++, s++) {
@@ -902,6 +921,16 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
             }
         }
 
+        if(presort) {                                /* keep it for the depth sort */
+            sorted_splat_t *r = &sort_recs[drawn++];
+            r->sx = sx; r->sy = sy; r->iz = iz;
+            r->ax = ax; r->ay = ay; r->bx = bx; r->by = by;
+            r->col = col; r->spec = spec;
+            if(iz < izmin) izmin = iz;
+            if(iz > izmax) izmax = iz;
+            continue;
+        }
+
         /* One sprite per splat: a 32-byte header carrying the splat's colour,
            then the 64-byte parallelogram (A, B, C; D is implied). */
         uint32_t *h = (uint32_t *)pvr_dr_target();
@@ -927,10 +956,12 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         drawn++;
     }
 
+    if(presort)
+        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3);
     if(mode != LIGHT_OFF && mode != LIGHT_FOG)
         draw_light_marker();
     if(has_case && show_case)
-        draw_glass();
+        draw_glass(presort ? 2 : 0);                 /* presort: the facing panes last */
     if(trans_state != TRANS_NONE)
         draw_scan_plane();
     draw_watermark(watermark_time);
@@ -1328,7 +1359,10 @@ static void glass_vertex_colour(const float *p, float alpha, int lit, uint32_t *
 /* Glass panes: faint face-on, stronger at grazing angles (a cheap Fresnel
    term). They go in the translucent list, so the PowerVR sorts them against
    the splats. */
-static void draw_glass(void) {
+/* which: 0 = everything (autosort), 1 = panes facing away from the camera,
+   2 = panes facing it, plus the edges (presort: back before the splats,
+   front after). */
+static void draw_glass(int which) {
     float c[8][3];
     box_corners(case_lo, case_hi, c);
     const int lit = light_is_moving();
@@ -1341,7 +1375,10 @@ static void draw_glass(void) {
             cx += c[box_faces[f][v]][0]; cy += c[box_faces[f][v]][1]; cz += c[box_faces[f][v]][2];
         }
         float vx = cam_eye[0] - cx * 0.25f, vy = cam_eye[1] - cy * 0.25f, vz = cam_eye[2] - cz * 0.25f;
-        float cosv = fabsf(n[0] * vx + n[1] * vy + n[2] * vz) / sqrtf(vx * vx + vy * vy + vz * vz);
+        float facing = n[0] * vx + n[1] * vy + n[2] * vz;
+        if((which == 1 && facing > 0.0f) || (which == 2 && facing <= 0.0f))
+            continue;
+        float cosv = fabsf(facing) / sqrtf(vx * vx + vy * vy + vz * vz);
         float fres = 1.0f - cosv;
         float alpha = 0.035f + 0.20f * fres * fres * fres;
 
@@ -1371,6 +1408,8 @@ static void draw_glass(void) {
         }
     }
 
+    if(which == 1)
+        return;
     /* Metal edges: the 12 box edges as thin screen-space quads, in pieces. */
     static const int edges[12][2] = {
         {0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}
@@ -1387,6 +1426,49 @@ static void draw_glass(void) {
             }
             draw_segment(pa, pb, ec, 0.7f);
         }
+    }
+}
+
+/* Presort: counting sort on depth (1/z quantised over this frame's own range,
+   far first), then stream the sprites to the Tile Accelerator in that order. */
+static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
+                           uint32_t h2, uint32_t h3) {
+    static uint32_t count[SORT_BUCKETS];
+    if(n <= 0)
+        return;
+    float scale = (SORT_BUCKETS - 1) / (izmax - izmin + 1e-9f);
+    memset(count, 0, sizeof(count));
+    for(int i = 0; i < n; i++) {
+        int k = (int)((sort_recs[i].iz - izmin) * scale);
+        sort_keys[i] = (uint16_t)k;
+        count[k]++;
+    }
+    uint32_t sum = 0;
+    for(int b = 0; b < SORT_BUCKETS; b++) {
+        uint32_t c = count[b];
+        count[b] = sum;
+        sum += c;
+    }
+    for(int i = 0; i < n; i++)
+        sort_order[count[sort_keys[i]]++] = (uint16_t)i;
+
+    for(int o = 0; o < n; o++) {
+        const sorted_splat_t *r = &sort_recs[sort_order[o]];
+        uint32_t *h = (uint32_t *)pvr_dr_target();
+        h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
+        h[4] = r->col; h[5] = r->spec; h[6] = 0; h[7] = 0;
+        pvr_dr_commit(h);
+        union { float f; uint32_t u; } *q = pvr_dr_target();
+        q[0].u = PVR_CMD_VERTEX_EOL;
+        q[1].f = r->sx - r->ax - r->bx; q[2].f = r->sy - r->ay - r->by; q[3].f = r->iz;
+        q[4].f = r->sx + r->ax - r->bx; q[5].f = r->sy + r->ay - r->by; q[6].f = r->iz;
+        q[7].f = r->sx + r->ax + r->bx;
+        pvr_dr_commit(q);
+        q = pvr_dr_target();
+        q[0].f = r->sy + r->ay + r->by; q[1].f = r->iz;
+        q[2].f = r->sx - r->ax + r->bx; q[3].f = r->sy - r->ay + r->by;
+        q[4].u = 0; q[5].u = 0x00000000; q[6].u = 0x3f800000; q[7].u = 0x3f803f80;
+        pvr_dr_commit(q);
     }
 }
 
@@ -1443,25 +1525,23 @@ static void update_lighting(void) {
 
 static void render_splats(void) {
     update_lighting();
-    /* Each light mode is compiled twice: with and without the scan-line
-       test, so normal frames pay nothing for transitions. */
-    if(trans_state != TRANS_NONE) {
-        switch(light_mode) {
-            case LIGHT_FOG:         render_splats_mode(LIGHT_FOG, 1); break;
-            case LIGHT_GLOW:        render_splats_mode(LIGHT_GLOW, 1); break;
-            case LIGHT_DIFFUSE:     render_splats_mode(LIGHT_DIFFUSE, 1); break;
-            case LIGHT_DIFFUSE_FOG: render_splats_mode(LIGHT_DIFFUSE_FOG, 1); break;
-            default:                render_splats_mode(LIGHT_OFF, 1); break;
-        }
-        return;
-    }
+    /* Each light mode is compiled four times: with and without the scan-line
+       test, and for autosort and presort, so each frame runs a loop with
+       only the work it needs. */
+    const int scan = trans_state != TRANS_NONE, pre = sort_mode;
+#define RENDER_VARIANTS(m) \
+    do { \
+        if(scan) { if(pre) render_splats_mode(m, 1, 1); else render_splats_mode(m, 1, 0); } \
+        else     { if(pre) render_splats_mode(m, 0, 1); else render_splats_mode(m, 0, 0); } \
+    } while(0)
     switch(light_mode) {
-        case LIGHT_FOG:         render_splats_mode(LIGHT_FOG, 0); break;
-        case LIGHT_GLOW:        render_splats_mode(LIGHT_GLOW, 0); break;
-        case LIGHT_DIFFUSE:     render_splats_mode(LIGHT_DIFFUSE, 0); break;
-        case LIGHT_DIFFUSE_FOG: render_splats_mode(LIGHT_DIFFUSE_FOG, 0); break;
-        default:                render_splats_mode(LIGHT_OFF, 0); break;
+        case LIGHT_FOG:         RENDER_VARIANTS(LIGHT_FOG); break;
+        case LIGHT_GLOW:        RENDER_VARIANTS(LIGHT_GLOW); break;
+        case LIGHT_DIFFUSE:     RENDER_VARIANTS(LIGHT_DIFFUSE); break;
+        case LIGHT_DIFFUSE_FOG: RENDER_VARIANTS(LIGHT_DIFFUSE_FOG); break;
+        default:                RENDER_VARIANTS(LIGHT_OFF); break;
     }
+#undef RENDER_VARIANTS
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1622,9 +1702,10 @@ static void render_hud(const pvr_stats_t *st) {
         hud_text(16, 106, line, 0xff80c0ff);
         snprintf(line, sizeof(line), "CAMERA %s", director_on ? director_shot_name() : "MANUAL");
         hud_text(16, 124, line, 0xff80c0ff);
+        hud_text(16, 142, sort_mode ? "SORT CPU PRESORT" : "SORT PVR AUTOSORT", 0xff80c0ff);
         if(size_mode) {
             snprintf(line, sizeof(line), "SIZE X%.2f", (double)size_mul[size_mode]);
-            hud_text(16, 142, line, 0xff80c0ff);
+            hud_text(16, 160, line, 0xff80c0ff);
         }
         snprintf(line, sizeof(line), "%d/%d %s", scene_index + 1, scene_count, scene_title);
         hud_text(16, 430, line, 0xffffe070);
@@ -1739,6 +1820,7 @@ static int handle_input(void) {
     if(!st)
         return 0;
 
+    static int prev_start_held;
     uint32_t now = st->buttons, pressed = now & ~prev;
     prev = now;
     if(now || st->ltrig > 8 || st->rtrig > 8 || abs(st->joyx) > 12 || abs(st->joyy) > 12)
@@ -1753,7 +1835,20 @@ static int handle_input(void) {
     }
     if(pressed & CONT_B) show_hud = !show_hud;
     if(pressed & CONT_X) show_case = !show_case;
-    if(pressed & CONT_START) size_mode = (size_mode + 1) % 3;
+    /* Start: tap for splat size, hold for a second to switch the sort mode */
+    {
+        static uint64_t start_down;
+        static int start_used;
+        uint64_t t = timer_ms_gettime64();
+        if(pressed & CONT_START) { start_down = t; start_used = 0; }
+        if((now & CONT_START) && !start_used && t - start_down > 900) {
+            sort_mode = !sort_mode;
+            start_used = 1;
+        }
+        if(!(now & CONT_START) && (prev_start_held) && !start_used)
+            size_mode = (size_mode + 1) % 3;
+        prev_start_held = (now & CONT_START) != 0;
+    }
     if(pressed & CONT_Y) light_mode = (light_mode + 1) % LIGHT_MODES;
     if(pressed & CONT_DPAD_RIGHT) request_scene(+1, 1);
     if(pressed & CONT_DPAD_LEFT)  request_scene(-1, 1);
@@ -1838,6 +1933,9 @@ static int shots_update(float dt) {
             load_scene(v->scene);
         director_on = 0;
         show_hud = 0;
+#ifdef DCSPLAT_SHOTS_PRESORT
+        sort_mode = 1;
+#endif
         trans_state = TRANS_NONE;
         light_mode = v->light;
         lit_valid = 0;
@@ -1863,7 +1961,10 @@ int main(int argc, char **argv) {
 #endif
     splats = memalign(32, MAX_SPLATS * sizeof(splat_t));
     lit_cols = memalign(32, MAX_SPLATS * sizeof(uint32_t));
-    if(!splats || !lit_cols) {
+    sort_recs = memalign(32, MAX_SPLATS * sizeof(sorted_splat_t));
+    sort_keys = malloc(MAX_SPLATS * sizeof(uint16_t));
+    sort_order = malloc(MAX_SPLATS * sizeof(uint16_t));
+    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order) {
         printf("out of memory for splats\n");
         return 1;
     }
@@ -1944,14 +2045,15 @@ int main(int argc, char **argv) {
         light_pos[2] = 0.38f * cam_default[2] * sinf(1.2f);
 #endif
 #ifdef DCSPLAT_SELFTEST
-        /* Emulator self-test: step through the light modes every 4 seconds. */
-        light_mode = (int)(now / 4.0f) % LIGHT_MODES;
+        /* Emulator self-test: alternate the sort mode every 6 seconds. */
+        sort_mode = (int)(now / 6.0f) & 1;
 #endif
 
         pvr_stats_t stats;
         pvr_get_stats(&stats);
 
         pvr_wait_ready();
+        pvr_set_presort_mode(sort_mode);
         pvr_scene_begin();
         camera_setup();
         pvr_list_begin(PVR_LIST_OP_POLY);
@@ -1971,12 +2073,13 @@ int main(int argc, char **argv) {
         if(now_ms - last_print > 2000) {
             last_print = now_ms;
             printf("fps %.1f  splats %d/%d  cpu %.2f ms  gpu %.2f ms  "
-                   "opb %dK (max %dK)  light %s  shot %s\n",
+                   "opb %dK (max %dK)  light %s  shot %s  sort %s\n",
                    (double)stats.frame_rate, last_drawn, draw_count, (double)cpu_ms,
                    (double)(stats.rnd_last_time / 1000) / 1000.0,
                    (int)(stats.opb_overflow_used / 1024),
                    (int)(stats.opb_overflow_used_max / 1024),
-                   light_names[light_mode], director_on ? director_shot_name() : "MANUAL");
+                   light_names[light_mode], director_on ? director_shot_name() : "MANUAL",
+                   sort_mode ? "cpu" : "pvr");
         }
     }
 
