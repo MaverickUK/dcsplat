@@ -15,6 +15,9 @@
 # LBA 11702, which is where mkdcdisc built the ISO to sit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Run with sudo on macOS (cdrecord needs root to open the drive); sudo's
+# PATH leaves out Homebrew, so add it back.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 ISO=build/dcsplat.iso
 SPEED=${SPEED:-}
