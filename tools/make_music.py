@@ -151,12 +151,57 @@ def compose(seconds):
     return loop
 
 
-def write_wav(path, loop):
+def compose_jingle(seconds=3.8):
+    """Title-screen chime: a soft rising bell arpeggio over a swelling Dmaj9
+    pad, with reverb, fading out before `seconds`. Same palette as the loop."""
+    rng = np.random.default_rng(2026)
+    n = int(seconds * SR)
+    t = np.arange(n) / SR
+    mix = np.zeros((n, 2))
+    # pad swell: 0.5 s attack, gentle decay to silence by the end
+    env = np.minimum(1, t / 0.5) * np.clip((seconds - 0.3 - t) / (seconds - 0.8), 0, 1) ** 1.5
+    cutoff = 300 + 700 * np.minimum(1, t / 1.2)
+    for i, m in enumerate(CHORDS[0]):
+        mix += (0.16, 0.10, 0.08, 0.06, 0.05)[i] * env[:, None] * pad_note(hz(m), n, rng, cutoff)
+    # arpeggio, panned left to right, then one high answering note
+    notes = [(0.15, 74, 0.2), (0.35, 78, 0.35), (0.55, 81, 0.5), (0.75, 85, 0.65), (0.95, 86, 0.8),
+             (1.45, 90, 0.5)]
+    blen = int(2.5 * SR)
+    for tb, m, pan in notes:
+        s0 = int(tb * SR)
+        e = min(n, s0 + blen)
+        b = bell(hz(m), blen, rng)[: e - s0] * (0.07 if m < 90 else 0.05)
+        mix[s0:e, 0] += b * np.cos(pan * np.pi / 2)
+        mix[s0:e, 1] += b * np.sin(pan * np.pi / 2)
+    ir = reverb_ir(2.5, rng, decay=0.9)
+    size = 1 << int(np.ceil(np.log2(n + len(ir))))
+    wet = np.zeros_like(mix)
+    for ch in range(2):
+        spec = np.fft.rfft(mix[:, ch], size) * np.fft.rfft(ir[:, ch], size)
+        wet[:, ch] = np.fft.irfft(spec, size)[:n]
+    out = 0.55 * mix + 0.7 * wet
+    fade = np.clip((seconds - t) / 0.6, 0, 1)                 # last 0.6 s fades to silence
+    out *= fade[:, None]
+    out -= out.mean(0)
+    return out * (0.45 / np.abs(out).max())
+
+
+def resample(x, sr_in, sr_out):
+    """Band-limited resampling by FFT (x: samples x channels)."""
+    n_out = int(round(len(x) * sr_out / sr_in))
+    spec = np.fft.rfft(x, axis=0)
+    out = np.zeros((n_out // 2 + 1, x.shape[1]), complex)
+    m = min(len(spec), len(out))
+    out[:m] = spec[:m]
+    return np.fft.irfft(out, n_out, axis=0) * (n_out / len(x))
+
+
+def write_wav(path, loop, rate=None):
     pcm = np.clip(np.rint(loop * 32767), -32768, 32767).astype("<i2")
     with wave.open(path, "wb") as w:
         w.setnchannels(2)
         w.setsampwidth(2)
-        w.setframerate(SR)
+        w.setframerate(rate or SR)
         w.writeframes(pcm.tobytes())
 
 
@@ -166,7 +211,25 @@ def main():
     ap.add_argument("--wav", help="16-bit WAV of the loop as composed")
     ap.add_argument("--as-played", help="16-bit WAV of the ADPCM decoded, as the AICA plays it")
     ap.add_argument("--seconds", type=float, default=64.0)
+    ap.add_argument("--jingle", help="title jingle as AICA ADPCM, 16 kHz, left then right")
+    ap.add_argument("--jingle-wav", help="16-bit WAV of the jingle at 16 kHz")
     args = ap.parse_args()
+    if args.jingle or args.jingle_wav:
+        import aica_adpcm as ad
+        j = resample(compose_jingle(), SR, 16000)
+        j *= 0.45 / np.abs(j).max()
+        if args.jingle_wav:
+            write_wav(args.jingle_wav, j, 16000)
+        pcm = np.clip(np.rint(j * 32767), -32768, 32767).astype(np.int16)
+        assert len(pcm) <= 65534, "an AICA voice plays at most 65534 samples"
+        if args.jingle:
+            with open(args.jingle, "wb") as f:
+                for ch in range(2):
+                    codes, _, _ = ad.encode(pcm[:, ch])   # from the decoder's reset state
+                    f.write(ad.pack(codes).tobytes())
+        print(f"jingle: {len(pcm) / 16000:.2f} s at 16 kHz, {len(pcm)} samples")
+        if not (args.adpcm or args.wav or args.as_played):
+            return
     loop = compose(args.seconds)
     pcm = np.clip(np.rint(loop * 32767), -32768, 32767).astype(np.int16)
     print(f"composed {len(loop) / SR:.1f} s: peak {np.abs(loop).max():.2f}, "

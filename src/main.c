@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <dc/sound/sound.h>
 #include <dc/sound/stream.h>
+#include <dc/sound/sfxmgr.h>
 #include <dc/spu.h>
 
 #define SCREEN_W 640.0f
@@ -32,6 +33,12 @@
 #define BYTES_PER_SPLAT (32 + 64)         /* sprite header + sprite */
 #define SIGMA_K 2.5f                      /* quad half-size, in standard deviations */
 #define TEX_SIZE 64
+/* Background colours chosen to be exact in the 16-bit (RGB565) framebuffer:
+   otherwise plain background and pixels blended through a transparent sprite
+   round to different levels, and a sprite's outline shows. */
+#define RGB565_BG(r5, g6, b5) (r5) / 31.0f, (g6) / 63.0f, (b5) / 31.0f
+#define TITLE_BG RGB565_BG(4, 9, 5)                 /* dark slate: text reads clearly */
+#define SCENE_BG RGB565_BG(0, 1, 1)                 /* near black */
 
 /* 64 bytes = two SH-4 cache lines. m[] holds the columns of M, where the
    splat's covariance is Sigma = M M^T; the 4th float of each is 0 so a
@@ -578,7 +585,7 @@ static void setup_pvr(void) {
         .opb_overflow_count = 10,
     };
     pvr_init(&params);
-    pvr_set_bg_color(0.02f, 0.02f, 0.05f);
+    pvr_set_bg_color(SCENE_BG);
 
     make_gauss_texture();
 
@@ -1618,10 +1625,10 @@ static void render_title(float t) {
     pvr_list_begin(PVR_LIST_OP_POLY);
     pvr_prim(&hud_hdr, sizeof(hud_hdr));
     if(t > 0.6f) {
-        hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xff90a0b0);
-        hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xffd0d8e0);
-        hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xffd0d8e0);
-        hud_text_centred(388, "HOLD B MUSIC  HOLD START SORTING", 0xffd0d8e0);
+        hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xffc0cad6);
+        hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xfff0f4f8);
+        hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xfff0f4f8);
+        hud_text_centred(388, "HOLD B MUSIC  HOLD START SORTING", 0xfff0f4f8);
         hud_text_centred(416, title_url, 0xffffc83d);
         if(((int)(t * 2.0f)) & 1)
             hud_text_centred(446, "PRESS START", 0xffffffff);
@@ -1822,6 +1829,7 @@ static size_t music_half, music_pos;      /* bytes per channel, play position */
 static uint32_t music_streamed;           /* bytes fed per channel, for the log */
 static int music_on = 1, music_playing, music_sent = -1;
 static float music_fade;                  /* 0..1 */
+static sfxhnd_t jingle;
 
 /* Direct stream callback: copy the next `req` bytes of each channel into the
    AICA-side buffers. */
@@ -1856,12 +1864,24 @@ static void music_load(void) {
         music_data = NULL;
         return;
     }
+    /* the title jingle: a one-shot sound effect, 3.8 s of 16 kHz stereo
+       ADPCM (an AICA voice plays at most 65534 samples) */
+    file_t jf = fs_open("/rd/jingle.adpcm", O_RDONLY);
+    if(jf >= 0) {
+        jingle = snd_sfx_load_fd(jf, fs_total(jf), 16000, 4, 2);
+        fs_close(jf);
+    }
     music_stream = snd_stream_alloc(NULL, SND_STREAM_BUFFER_MAX_ADPCM);
     if(music_stream == SND_STREAM_INVALID) {
         music_data = NULL;
         return;
     }
     snd_stream_set_callback_direct(music_stream, music_fill);
+}
+
+static void __attribute__((unused)) jingle_play(void) {
+    if(jingle)
+        snd_sfx_play(jingle, 200, 128);
 }
 
 static void __attribute__((unused)) music_start(void) {   /* unused in the screenshot build */
@@ -2088,7 +2108,10 @@ int main(int argc, char **argv) {
 
 #ifndef DCSPLAT_SHOTS
     /* Title screen: the logo, the controls and the project's URL, until a
-       button is pressed or TITLE_SECONDS pass. Then the first scene scans in. */
+       button is pressed or TITLE_SECONDS pass. Then the first scene scans in.
+       A dark slate background so the text and its shadow read clearly. */
+    pvr_set_bg_color(TITLE_BG);
+    jingle_play();
     for(;;) {
         float t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f;
         maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
@@ -2103,12 +2126,14 @@ int main(int argc, char **argv) {
         render_title(t);
         pvr_scene_finish();
     }
+    pvr_set_bg_color(SCENE_BG);  /* the scenes' near-black */
     trans_state = TRANS_IN;
     trans_t = 0.0f;
     last_input_ms = prev_ms = timer_ms_gettime64();
     music_start();                          /* fades in as the first scene scans in */
 #else
     /* screenshot tour: grab the title screen first */
+    pvr_set_bg_color(TITLE_BG);
     for(float t = 0.0f; t < 2.6f; t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f) {
         pvr_wait_ready();
         pvr_scene_begin();
@@ -2117,6 +2142,7 @@ int main(int argc, char **argv) {
     }
     pvr_wait_ready();
     dump_front_buffer("title");
+    pvr_set_bg_color(SCENE_BG);
 #endif
 
     for(;;) {
