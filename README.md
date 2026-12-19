@@ -35,6 +35,8 @@ The Dreamcast's PowerVR2 doesn't need that sort:
 - **Store queues stream geometry.** Splats go straight from the CPU to the chip's Tile Accelerator through the SH-4's store queues, 32 bytes at a time, without a vertex buffer in main RAM.
 - **Sprites are a native primitive.** A projected splat is a parallelogram, and the PowerVR draws one from three corners as a single sprite: 96 bytes per splat instead of 128 for a triangle strip, and one primitive instead of two.
 
+Per-pixel sorting has a cost on the chip, so the demo can also do it the PC way, as an A/B test. Hold Start and the CPU bucket-sorts the visible splats by depth (4,096 buckets over the frame's depth range), switches the PowerVR to presort mode, and submits far to near. In Flycast that costs about 7 ms of CPU per frame. Real hardware will show whether it saves more than that on the graphics chip.
+
 The limits are just as real. Translucent sorting costs grow with how many layers overlap, CPU time per splat caps the count at 60 fps, and splats lose their view-dependent colour (spherical harmonics). That's why each scene is cut to 16,000 splats, and why the demo reports what each scene costs.
 
 ## How it works
@@ -98,7 +100,8 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | B | On-screen stats on/off |
 | X | Glass case on/off |
 | Y | Light mode |
-| Start | Splat size (1×, ½×, ¼×) to see individual Gaussians |
+| Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
+| Start (hold 1 s) | Switch translucency sorting: PowerVR autosort ↔ CPU presort |
 | D-pad left/right | Previous/next scene |
 | D-pad up/down | Fewer/more splats |
 | Stick, L/R triggers | Orbit, zoom |
