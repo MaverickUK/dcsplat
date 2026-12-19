@@ -1864,7 +1864,7 @@ static void music_load(void) {
     snd_stream_set_callback_direct(music_stream, music_fill);
 }
 
-static void music_start(void) {
+static void __attribute__((unused)) music_start(void) {   /* unused in the screenshot build */
     if(!music_data || music_playing)
         return;
     snd_stream_volume(music_stream, 0);   /* fades in from silence */

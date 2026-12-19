@@ -127,7 +127,7 @@ Scenes are defined in [`tools/scenes.json`](tools/scenes.json): source file, con
 
 ### Emulator
 
-In Flycast, pick a renderer with **per-pixel** translucency sorting: OpenGL 4.3+ or Vulkan, the "OIT" option. The per-triangle sorting fallback gets the glass and the scan plane wrong. On macOS that means Vulkan through MoltenVK, because macOS stops at OpenGL 4.1. If the music crackles, Flycast is dipping below full speed. Raise its audio buffer (`aica.BufferSize`) or turn on auto latency.
+Flycast's per-triangle Vulkan renderer (`pvr.rend = 4`) is the one to use. The glass, scan plane and splats are split into small enough pieces that per-triangle sorting looks essentially the same as the hardware's per-pixel sorting. The per-pixel "OIT" renderer is more faithful, but it keeps every layer of every pixel, so in heavy scenes (the Splat Garden, the rooms) it fell to half speed on an M1, and the music then crackles as the emulator falls behind real time. On macOS, Vulkan means MoltenVK, because macOS stops at OpenGL 4.1.
 
 ### Screenshots: how these were taken
 
