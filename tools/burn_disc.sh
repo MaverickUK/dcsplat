@@ -67,8 +67,37 @@ if [ -z "$SPEED" ]; then
 fi
 
 echo
-echo "This writes $ISO to the blank CD-R in the drive (two sessions). Ctrl-C now to stop."
+if [ "$RESUME" = 1 ]; then
+    echo "This writes the data track of $ISO to the disc in the drive. Ctrl-C now to stop."
+else
+    echo "This writes $ISO to the blank CD-R in the drive (two sessions). Ctrl-C now to stop."
+fi
 read -r -p "Press Return to burn at ${SPEED}x... "
+
+# macOS: the disk arbitration daemon keeps claiming the disc between
+# commands, which stops cdrecord getting exclusive access. The standard fix:
+# eject, pause the daemon, reinsert, burn, and always resume it afterwards
+# (no new disks mount while it is paused).
+DA_PID=$(pgrep -x diskarbitrationd || true)
+resume_da() {
+    if [ -n "$DA_PID" ]; then
+        kill -CONT "$DA_PID" 2>/dev/null || true
+        echo "Disk arbitration resumed."
+    fi
+}
+if [ -n "$DA_PID" ]; then
+    trap resume_da EXIT INT TERM
+    [ -n "$CDDISK" ] && diskutil unmountDisk "$CDDISK" >/dev/null 2>&1 || true
+    drutil eject >/dev/null 2>&1 || true
+    kill -STOP "$DA_PID"
+    echo
+    echo "Disk arbitration paused (it is resumed automatically when this script ends)."
+    read -r -p "Push the drive tray closed with the disc in it, wait 10 seconds, then press Return... "
+    for i in 1 2 3 4 5 6 7 8 9 10; do                 # wait for the disc to be ready
+        cdrecord dev="$DEV" -msinfo >/dev/null 2>&1 && break
+        sleep 2
+    done
+fi
 
 # Track-at-once for both sessions: some drives (e.g. the LG GP60NS60) reject
 # the cue sheet that session-at-once needs for the data track.
