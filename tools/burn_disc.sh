@@ -2,8 +2,13 @@
 # Burn build/dcsplat.iso (from `make disc`) to a blank CD-R as a self-booting
 # Dreamcast MIL-CD, with cdrecord (Homebrew: brew install cdrtools).
 #
-#   tools/burn_disc.sh            burn at 8x on the first CD writer found
-#   SPEED=4 tools/burn_disc.sh    slower: often more reliable on Dreamcasts
+#   tools/burn_disc.sh            burn at 4x (raised to the disc's minimum if
+#                                 it is rated higher), on the first CD writer
+#   SPEED=8 tools/burn_disc.sh    choose the speed yourself
+#
+# Slow burns read most reliably on a Dreamcast's GD-ROM laser; 4x is the usual
+# advice. But media built for high speeds can burn worse below their rated
+# range, so the script reads the blank disc's rated speeds (ATIP) first.
 #
 # Standard two-session layout: session 1 is a short silent audio track,
 # session 2 the data track (with the IP.BIN boot sector) starting at
@@ -12,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ISO=build/dcsplat.iso
-SPEED=${SPEED:-8}
+SPEED=${SPEED:-}
 EXPECT_MSINFO="0,11702"
 
 [ -f "$ISO" ] || { echo "No $ISO: run 'make disc' first." >&2; exit 1; }
@@ -22,6 +27,18 @@ command -v cdrecord >/dev/null || { echo "cdrecord not found: brew install cdrto
 DEV=${DEV:-IOCompactDiscServices}
 echo "Using writer: $DEV"
 cdrecord dev="$DEV" -inq || { echo "No CD writer answered. Is the drive plugged in?" >&2; exit 1; }
+
+# The blank disc's rated write speeds, from its ATIP
+ATIP=$(cdrecord dev="$DEV" -atip 2>&1 || true)
+echo "$ATIP" | grep -iE "manufacturer|speed|disk type|lead-out" || true
+MIN_SPEED=$(echo "$ATIP" | sed -n 's/.*[Ll]owest recommended speed[^0-9]*\([0-9]*\).*/\1/p' | head -1)
+if [ -z "$SPEED" ]; then
+    SPEED=4
+    if [ -n "$MIN_SPEED" ] && [ "$MIN_SPEED" -gt "$SPEED" ]; then
+        SPEED=$MIN_SPEED
+        echo "This disc is rated for ${MIN_SPEED}x and up, so burning at ${SPEED}x."
+    fi
+fi
 
 echo
 echo "This writes $ISO to the blank CD-R in the drive (two sessions). Ctrl-C now to stop."
