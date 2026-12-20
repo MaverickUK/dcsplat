@@ -73,13 +73,15 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 
 #ifdef DCSPLAT_PVRTEST
 /* Hardware self-test: the PVR is set up once per configuration in turn. */
-typedef struct { const char *name; int op, tr, pt, vbuf, ovf; } pvrtest_cfg_t;
+typedef struct { const char *name; int op, tr, pt, vbuf, ovf, sort; float sigma; } pvrtest_cfg_t;
+#define PVRTEST_VBUF (MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024)
+/* Round 1 found the PVR setup sound and autosort's render time the problem;
+   round 2 compares autosort with the CPU presort. */
 static const pvrtest_cfg_t pvrtest_cfgs[] = {
-    { "OURS",    PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 20 },
-    { "NO PT",   PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_0,  MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 20 },
-    { "OVF 0",   PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 0 },
-    { "TR16 PT0",PVR_BINSIZE_16, PVR_BINSIZE_16, PVR_BINSIZE_0,  MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 4 },
-    { "KOS DEF", PVR_BINSIZE_16, PVR_BINSIZE_16, PVR_BINSIZE_0,  512 * 1024, 0 },
+    { "AUTO",     PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 0, 2.5f },
+    { "PRESORT",  PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 1, 2.5f },
+    { "PRE 2.0S", PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 1, 2.0f },
+    { "PRE NOPT", PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_0,  PVRTEST_VBUF, 20, 1, 2.5f },
 };
 #define PVRTEST_CFGS (int)(sizeof(pvrtest_cfgs) / sizeof(pvrtest_cfgs[0]))
 static int pvrtest_ci;
@@ -184,7 +186,10 @@ static void set_extent(float k) {
 /* Translucency ordering: 0 = PowerVR autosort (per pixel, in hardware),
    1 = CPU presort (per splat, bucket sort by depth; the PowerVR then blends in
    submission order). Hold Start to switch: a hardware A/B test. */
-static int sort_mode;
+/* Presort by default: on the real PowerVR, autosort's cost grows with the
+   square of the overlap in each tile, and thousands of overlapping splats
+   took it from 13 ms to over 200 ms a frame (Flycast doesn't model this). */
+static int sort_mode = 1;
 typedef struct {
     float sx, sy, iz, ax, ay, bx, by;
     uint32_t col, spec;
@@ -249,7 +254,10 @@ static volatile uint32_t heartbeat;
 static uint32_t wait_timeouts;            /* the PVR didn't take a new frame within 100 ms */
 static inline void frame_wait(void) {
     heartbeat++;
-    if(pvr_wait_ready() < 0)
+    /* Keep waiting while the PVR is still busy (each wait gives up after
+       100 ms): starting a new scene on top of an unfinished one corrupts
+       both. After 5 s, go on regardless. */
+    for(int n = 0; pvr_wait_ready() < 0 && n < 50; n++)
         wait_timeouts++;
 }
 
@@ -2551,7 +2559,7 @@ static void crash_line(const char *str, uint16_t col) {
 }
 
 /* v in decimal, right-aligned in w characters */
-static char * __attribute__((unused)) crash_num(char *d, uint32_t v, int w) {
+__attribute__((unused)) static char *crash_num(char *d, uint32_t v, int w) {
     char tmp[12];
     int n = 0;
     do { tmp[n++] = '0' + v % 10; v /= 10; } while(v && n < 10);
@@ -2814,8 +2822,8 @@ static int shots_update(float dt) {
 /* ------------------------------------------------------------------------ */
 typedef struct { const char *name; float secs; int splats; } pvrtest_stage_t;
 static const pvrtest_stage_t pvrtest_stages[] = {
-    { "TITLE", 3.0f, -1 }, { "0", 2.0f, 0 }, { "1000", 2.5f, 1000 },
-    { "4000", 2.5f, 4000 }, { "ALL", 3.0f, -2 },
+    { "TITLE", 3.0f, -1 }, { "1000", 2.5f, 1000 }, { "4000", 2.5f, 4000 },
+    { "8000", 3.0f, 8000 }, { "ALL", 4.0f, -2 },
 };
 #define PVRTEST_STAGES (int)(sizeof(pvrtest_stages) / sizeof(pvrtest_stages[0]))
 typedef struct { uint32_t frames, renders, timeouts, errs[6], vtx, ovf, rnd_ms; int done; } pvrtest_res_t;
@@ -2863,6 +2871,8 @@ static void pvrtest_run(void) {
             setup_pvr();
         }
         const int cap = (VBUF_SIZE - 64 * 1024) / BYTES_PER_SPLAT;
+        sort_mode = pvrtest_cfgs[c].sort;
+        set_extent(pvrtest_cfgs[c].sigma);
         for(int si = 0; si < PVRTEST_STAGES; si++) {
             const pvrtest_stage_t *st = &pvrtest_stages[si];
             pvrtest_res_t *r = &pvrtest_res[c][si];
@@ -2893,6 +2903,7 @@ static void pvrtest_run(void) {
                 uint32_t rnd = (uint32_t)(stats.rnd_last_time / 1000000);
                 if(rnd > r->rnd_ms && rnd < 10000) r->rnd_ms = rnd;   /* not the stale value after an init */
                 frame_wait();
+                pvr_set_presort_mode(sort_mode);
                 pvr_scene_begin();
                 if(st->splats == -1) {
                     render_title(1.0f + (float)(now_ms - t0) / 1000.0f);
