@@ -80,14 +80,14 @@ disc: dcsplat-cd.elf $(DISC_FILES)
 # For DreamShell's file manager (no disc emulation): five scenes, both music
 # encodings and the textures in a romdisk inside one binary.
 SD_DIR = build/sdrom
-# The scenes built in, as a fallback for when the card has no /dcsplat folder
-# (and for Flycast, which has no SD adapter). Each costs about 1 MB of RAM,
-# and DreamShell wouldn't launch a 13 MB program with all ten.
-SD_SCENES = 00-plush 01-splat-garden 02-sneaker 04-bicycle 08-living-room
+# The SD build reads its scenes from /dcsplat on the card, so it carries none
+# (DreamShell wouldn't launch a 13 MB program with all ten built in). For
+# Flycast, which has no SD adapter, build in some: make sd SD_SCENES="00-plush"
+SD_SCENES =
 
 dcsplat-sd.elf: src/main.o $(DISC_FILES)
 	rm -rf $(SD_DIR) && mkdir -p $(SD_DIR)
-	for s in $(SD_SCENES); do cp romdisk/$$s.gsp $(SD_DIR)/; done
+	$(foreach s,$(SD_SCENES),cp romdisk/$(s).gsp $(SD_DIR)/;)
 	cp $(DISC_FILES) $(SD_DIR)/
 	$(KOS_GENROMFS) -f build/sdrom.img -d $(SD_DIR)
 	$(KOS_BASE)/utils/bin2c/bin2c build/sdrom.img build/sdrom_tmp.c romdisk

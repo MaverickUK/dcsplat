@@ -26,6 +26,7 @@
 #include <dc/sound/stream.h>
 #include <dc/spu.h>
 #include <assert.h>
+#include <stdarg.h>
 #include <dc/sd.h>
 #include <fat/fs_fat.h>
 #include <malloc.h>
@@ -299,13 +300,33 @@ static const char *asset_path(const char *name) {
    them to tell a hang from a slow moment. */
 static volatile uint32_t heartbeat;
 static uint32_t wait_timeouts;            /* the PVR didn't take a new frame within 100 ms */
+
+/* The last few things the player did, with the frame number, for the crash
+   screens: "it froze after a scene change" becomes which change, when. */
+#define EVENTS 8
+static char events[EVENTS][28];
+static int event_n;
+static void note_event(const char *fmt, ...) {
+    va_list ap;
+    char *d = events[event_n++ % EVENTS];
+    int k = snprintf(d, sizeof(events[0]), "%lu ", (unsigned long)heartbeat);
+    va_start(ap, fmt);
+    vsnprintf(d + k, sizeof(events[0]) - k, fmt, ap);
+    va_end(ap);
+}
+
+static void pvr_stalled(void);
 static inline void frame_wait(void) {
     heartbeat++;
     /* Keep waiting while the PVR is still busy (each wait gives up after
        100 ms): starting a new scene on top of an unfinished one corrupts
        both. After 5 s, go on regardless. */
-    for(int n = 0; pvr_wait_ready() < 0 && n < 50; n++)
+    int n = 0;
+    while(pvr_wait_ready() < 0) {
         wait_timeouts++;
+        if(++n == 50)
+            pvr_stalled();                  /* 5 s: it isn't coming back */
+    }
 }
 
 /* The PVR's error interrupts, counted (then passed on to KOS as before):
@@ -383,14 +404,19 @@ static void make_plaque(const char *title);
 static kos_blockdev_t sd_dev;
 static int sd_mounted;
 static const char *scene_source = "RD";
+static const char *sd_status = "NO SD CARD";
 
 static void mount_sd(void) {
     uint8_t ptype;
     dbgio_dev_select("null");
     if(sd_init() == 0) {
-        if(sd_blockdev_for_partition(0, &sd_dev, &ptype) == 0 && fs_fat_init() == 0 &&
-           fs_fat_mount("/sd", &sd_dev, FS_FAT_MOUNT_READONLY) == 0) {
+        if(sd_blockdev_for_partition(0, &sd_dev, &ptype) != 0)
+            sd_status = "SD CARD HAS NO PARTITION";
+        else if(fs_fat_init() != 0 || fs_fat_mount("/sd", &sd_dev, FS_FAT_MOUNT_READONLY) != 0)
+            sd_status = "SD CARD IS NOT FAT";
+        else {
             sd_mounted = 1;
+            sd_status = "NO DCSPLAT FOLDER ON THE SD CARD";
             return;                        /* the console stays off */
         }
         sd_shutdown();
@@ -399,7 +425,9 @@ static void mount_sd(void) {
     printf("no SD card: scenes from the romdisk\n");
 }
 
-static void load_tick(void);
+static void load_progress(float p);
+static uint64_t load_start_ms;
+static char load_title[40];
 
 static int by_name(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
@@ -445,17 +473,21 @@ static int load_scene(int idx) {
     int n = (int)hdr.count;
     if(n > MAX_SPLATS)
         n = MAX_SPLATS;
-    /* In pieces, keeping the music fed and the watchdog quiet: the SD card
-       reads at only a few hundred KB/s. */
+    memcpy(load_title, hdr.title, sizeof(load_title));
+    load_title[sizeof(load_title) - 1] = 0;
+    load_start_ms = timer_ms_gettime64();
+    /* In pieces, keeping the music fed and the watchdog quiet, and showing
+       a loading screen if it's slow: the SD card reads at only a few hundred
+       KB/s. */
     for(int done = 0; done < n; ) {
-        int k = n - done < 1024 ? n - done : 1024;
+        int k = n - done < 256 ? n - done : 256;
         if((int)fread(splats + done, sizeof(splat_t), k, f) != k) {
             printf("short read in %s\n", path);
             fclose(f);
             return -1;
         }
         done += k;
-        load_tick();
+        load_progress((float)done / (float)n);
     }
     fclose(f);
 
@@ -548,6 +580,7 @@ static void change_scene(int step) {
     for(int tries = 0; tries < scene_count; tries++) {
         int idx = ((scene_index + step * (tries + 1)) % scene_count + scene_count) % scene_count;
         if(load_scene(idx) == 0) {
+            note_event("LOADED %d", idx + 1);
             director_reset();
             apply_fog();
             return;
@@ -560,6 +593,7 @@ static void change_scene(int step) {
 static void request_scene(int step, int fast) {
     if(trans_state == TRANS_OUT)
         return;                                       /* already on the way out */
+    note_event("SCENE %+d", step);
     trans_out_s = fast ? 0.35f : 0.8f;
     trans_in_s = fast ? 0.6f : 1.2f;
     trans_step = step;
@@ -1059,6 +1093,7 @@ static void set_resolution(int low) {
     vid_set_mode(low ? DM_320x240 : DM_640x480, PM_RGB565);
     lowres = low;
     res_scale = low ? 0.5f : 1.0f;
+    note_event("RES %d", low ? 320 : 640);
     setup_pvr();
     pvr_set_bg_color(SCENE_BG);
     printf("dcsplat: %dx%d\n", low ? 320 : 640, low ? 240 : 480);
@@ -1982,6 +2017,50 @@ static void hud_text_centred(float y, const char *str, uint32_t col) {
     hud_text(VIRT_W * 0.5f - (strlen(str) * HUD_ADVANCE - HUD_P) * 0.5f, y, str, col);
 }
 
+/* The loading screen, while a scene streams in from the SD card: the scan
+   plane's violet beam, drawn as a row of Gaussian splats that light up from
+   left to right as the file arrives, with a bright head at the read point
+   and motes rising off the lit part. */
+static void render_loading(float p, float t) {
+    const float x0 = 140.0f, x1 = 500.0f, y = 228.0f, head = x0 + (x1 - x0) * p;
+    char line[48];
+    frame_wait();
+    pvr_scene_begin();
+    pvr_list_begin(PVR_LIST_OP_POLY);
+    pvr_prim(&hud_hdr, sizeof(hud_hdr));
+    hud_text_centred(256, load_title, 0xfff0f4f8);
+    snprintf(line, sizeof(line), "%s  %d%%", sd_mounted ? "READING SD CARD" : "LOADING", (int)(p * 100.0f));
+    hud_text_centred(278, line, 0xffb8a8f0);
+    pvr_list_finish();
+    if(PT_LIST_ON) { pvr_list_begin(PVR_LIST_PT_POLY); pvr_list_finish(); }
+    pvr_list_begin(PVR_LIST_TR_POLY);
+    const int N = 48;
+    for(int i = 0; i < N; i++) {                 /* the beam, unlit then lit */
+        float u = (i + 0.5f) / N, x = x0 + (x1 - x0) * u;
+        uint32_t col;
+        if(u > p)
+            col = 0x302c60e0;
+        else {
+            float a = 0.55f + 0.25f * sinf(t * 6.0f - i * 0.45f);
+            col = ((uint32_t)(a * 255.0f) << 24) | 0xd090f8;
+        }
+        emit_sprite(&hdr_plain, x, y, 90.0f, 9.0f, 0.0f, 0.0f, 4.0f, col);
+    }
+    for(int k = 0; k < 24 && p > 0.02f; k++) {   /* motes rising off it */
+        float h1 = fabsf(fmodf(sinf(k * 12.9898f) * 43758.55f, 1.0f));   /* scattered */
+        float h2 = fabsf(fmodf(sinf(k * 78.233f) * 12345.67f, 1.0f));
+        float ph = fmodf(t * (0.5f + 0.4f * h2) + h1 * 3.0f, 1.0f);
+        float x = x0 + h1 * (head - x0);
+        float a = (1.0f - ph) * 0.6f;
+        emit_sprite(&hdr_plain, x, y - 6.0f - ph * 54.0f, 92.0f, 2.5f, 0.0f, 0.0f, 2.5f,
+                    ((uint32_t)(a * 255.0f) << 24) | 0xe8d8ff);
+    }
+    emit_sprite(&hdr_plain, head, y, 94.0f, 30.0f, 0.0f, 0.0f, 11.0f, 0xa0b080ff);   /* head */
+    emit_sprite(&hdr_plain, head, y, 96.0f, 10.0f, 0.0f, 0.0f, 4.0f, 0xf0ffffff);
+    pvr_list_finish();
+    pvr_scene_finish();
+}
+
 #ifdef DCSPLAT_DIAG
 #define TITLE_SECONDS 60.0f                /* time to read the diagnostics */
 #else
@@ -2467,11 +2546,23 @@ static void music_switch_variant(void) {
     snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
 }
 
-/* Called during a long load. */
-static void load_tick(void) {
+static void render_loading(float p, float t);
+
+/* Called through a scene load: keep the music fed, and once the load has
+   taken a moment, show the loading screen at up to 30 fps. */
+static void load_progress(float p) {
+    static uint64_t last_frame;
     heartbeat++;
     if(music_playing)
         snd_stream_poll(music_stream);
+#ifdef DCSPLAT_LOAD_TEST
+    thd_sleep(40);                          /* as slow as an SD card, roughly */
+#endif
+    uint64_t now = timer_ms_gettime64();
+    if(now - load_start_ms < 150 || now - last_frame < 33)
+        return;
+    last_frame = now;
+    render_loading(p, (float)(now - load_start_ms) / 1000.0f);
 }
 
 /* Keep the stream fed and fade towards on/off: in over 4 s, out over 1 s. */
@@ -2593,10 +2684,13 @@ static int handle_input(void) {
         if(pressed & CONT_X) { x_down = t; x_used = 0; }
         if((now & CONT_X) && !x_used && t - x_down > 900) {
             set_extent(sigma_k < 2.25f ? 2.5f : 2.0f);
+            note_event("EXTENT %d", (int)(sigma_k * 10.0f + 0.5f));
             x_used = 1;
         }
-        if(!(now & CONT_X) && x_held && !x_used)
+        if(!(now & CONT_X) && x_held && !x_used) {
             show_case = !show_case;
+            note_event("CASE %d", show_case);
+        }
         x_held = (now & CONT_X) != 0;
     }
     /* Start: tap for splat size, hold for a second to switch the sort mode */
@@ -2607,10 +2701,11 @@ static int handle_input(void) {
         if(pressed & CONT_START) { start_down = t; start_used = 0; }
         if((now & CONT_START) && !start_used && t - start_down > 900) {
             sort_mode = !sort_mode;
+            note_event(sort_mode ? "PRESORT" : "AUTOSORT");
             start_used = 1;
         }
         if(!(now & CONT_START) && (prev_start_held) && !start_used)
-            size_mode = (size_mode + 1) % 3;
+        { size_mode = (size_mode + 1) % 3; note_event("SIZE %d", size_mode); }
         prev_start_held = (now & CONT_START) != 0;
     }
     /* Y: tap for the light mode, hold for the music encoding (A/B) */
@@ -2624,7 +2719,7 @@ static int handle_input(void) {
             y_used = 1;
         }
         if(!(now & CONT_Y) && y_held && !y_used)
-            light_mode = (light_mode + 1) % LIGHT_MODES;
+        { light_mode = (light_mode + 1) % LIGHT_MODES; note_event("LIGHT %d", light_mode); }
         y_held = (now & CONT_Y) != 0;
     }
     if(pressed & CONT_DPAD_RIGHT) request_scene(+1, 1);
@@ -2638,6 +2733,7 @@ static int handle_input(void) {
         while(order[k] != detail_level) k++;
         if((pressed & CONT_DPAD_UP) && k < DETAIL_LEVELS - 1) detail_level = order[k + 1];
         if((pressed & CONT_DPAD_DOWN) && k > 0) detail_level = order[k - 1];
+        if(pressed & (CONT_DPAD_UP | CONT_DPAD_DOWN)) note_event("DETAIL %d", detail_level);
     }
 
     int jx = st->joyx, jy = st->joyy;
@@ -2879,6 +2975,12 @@ static void crash_halt(void) {
 #ifdef DCSPLAT_PVRTEST
     pvrtest_table();
 #endif
+    if(event_n) {
+        crash_y += CRASH_GAP(4);
+        crash_line("LAST EVENTS (FRAME, WHAT):", 0xffe0);
+        for(int i = event_n > EVENTS ? event_n - EVENTS : 0; i < event_n; i++)
+            crash_line(events[i % EVENTS], 0xc618);
+    }
     crash_y += CRASH_GAP(8);
     crash_line("BUILD " __DATE__, 0x8410);
     for(;;) { }
@@ -2980,6 +3082,24 @@ static void *watchdog(void *arg) {
         crash_halt();
     }
     return NULL;
+}
+
+/* The PowerVR took no new frame for 5 s: it has stopped. */
+static void pvr_stalled(void) {
+    char buf[48];
+    crash_begin("GRAPHICS CHIP STOPPED");
+    snprintf(buf, sizeof(buf), "SCENE %d  SPLATS %d  CAP %d", scene_index + 1, last_drawn, detail_cap);
+    crash_line(buf, 0xffff);
+    snprintf(buf, sizeof(buf), "%s  %dX%d  EXTENT %d  SIZE %d", sort_mode ? "PRESORT" : "AUTOSORT",
+             lowres ? 320 : 640, lowres ? 240 : 480, (int)(sigma_k * 10.0f + 0.5f), size_mode);
+    crash_line(buf, 0xffff);
+    snprintf(buf, sizeof(buf), "LIGHT %d  CASE %d  TRANS %d", light_mode, show_case, trans_state);
+    crash_line(buf, 0xffff);
+    snprintf(buf, sizeof(buf), "ERR %lu %lu %lu %lu %lu %lu", (unsigned long)pvr_errs[0],
+             (unsigned long)pvr_errs[1], (unsigned long)pvr_errs[2], (unsigned long)pvr_errs[3],
+             (unsigned long)pvr_errs[4], (unsigned long)pvr_errs[5]);
+    crash_line(buf, 0xffff);
+    crash_halt();
 }
 
 static void crash_install(void) {
@@ -3284,7 +3404,7 @@ int main(int argc, char **argv) {
     PROBE(5);
     DIAG("found %d scenes", scene_count);
     if(!scene_count)
-        fatal_screen("NO SCENES FOUND ON SD, CD OR ROMDISK");
+        fatal_screen(sd_status);            /* the SD build has no scenes of its own */
     scene_index = -1;
     change_scene(+1);
     DIAG("scene loaded: %d", scene_index);
@@ -3410,6 +3530,19 @@ int main(int argc, char **argv) {
 #endif
 
     for(;;) {
+#ifdef DCSPLAT_LOAD_TEST                    /* Flycast: a scene change every 7 s */
+        {
+            static uint64_t next;
+            uint64_t now = timer_ms_gettime64();
+            if(!next) next = now + 7000;
+            if(now > next) {
+                next = now + 7000;
+                if(scene_index == 2 && DCSPLAT_LOAD_TEST == 2)
+                    pvr_stalled();          /* check the stall screen */
+                request_scene(+1, 1);
+            }
+        }
+#endif
         if(!bench_on && handle_input())
             break;
 
