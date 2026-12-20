@@ -230,7 +230,12 @@ def main():
             with open(args.jingle, "wb") as f:
                 for ch in range(2):
                     codes, _, _ = ad.encode(pcm[:, ch], leak=args.leak)   # from the reset state
-                    f.write(ad.pack(codes).tobytes())
+                    b = ad.pack(codes).tobytes()
+                    # Each channel a whole number of 32-byte blocks, so the
+                    # right channel starts aligned: the player copies 4 bytes
+                    # at a time, and an unaligned read crashes a real SH-4.
+                    # 0x80 bytes (codes 0 and 8 alternating) are ADPCM silence.
+                    f.write(b + b"\x80" * (-len(b) % 32))
         print(f"jingle: {len(pcm) / SR:.2f} s, {len(pcm)} samples")
         if not (args.adpcm or args.wav or args.as_played):
             return

@@ -25,6 +25,7 @@
 #include <dc/sound/sound.h>
 #include <dc/sound/stream.h>
 #include <dc/spu.h>
+#include <assert.h>
 
 /* Diagnostic build (-DDCSPLAT_DIAG): progress checkpoints printed to the
    screen through KOS's framebuffer console, to find where start-up stalls on
@@ -215,6 +216,14 @@ static const char *asset_path(const char *name) {
 
 /* A whole file: mapped in place on the romdisk, read into RAM from the CD.
    Returns NULL if missing. */
+/* Every frame goes through here: the watchdog (see crash_install) counts
+   them to tell a hang from a slow moment. */
+static volatile uint32_t heartbeat;
+static inline void frame_wait(void) {
+    heartbeat++;
+    pvr_wait_ready();
+}
+
 static const uint8_t *load_asset(const char *name, size_t *size) {
     file_t f = fs_open(asset_path(name), O_RDONLY);
     if(f < 0)
@@ -726,7 +735,7 @@ static void probe(int step) {
     printf("probe step %d\n", step);
     uint64_t t0 = timer_ms_gettime64();
     while(timer_ms_gettime64() - t0 < 1500) {
-        pvr_wait_ready();
+        frame_wait();
         pvr_scene_begin();
         pvr_list_begin(PVR_LIST_OP_POLY);
         pvr_prim(&probe_hdr, sizeof(probe_hdr));
@@ -2097,6 +2106,28 @@ static size_t music_fill(snd_stream_hnd_t hnd, uintptr_t left, uintptr_t right, 
     return req;
 }
 
+/* Stream data rule: each channel starts 4-byte aligned and is a whole number
+   of 32-byte blocks. spu_memload reads the source 4 bytes at a time, and on a
+   real SH-4 an unaligned read is an address-error exception (Flycast lets it
+   pass). An odd-sized jingle put its right channel on an odd address, which
+   crashed the console the moment the title jingle started. Data already in
+   shape is used as is; anything else is copied out, padded with ADPCM silence. */
+static const uint8_t *align_stereo(const uint8_t *src, size_t size, size_t *half_out) {
+    size_t half = size / 2, h = (half + 31) & ~(size_t)31;
+    *half_out = h;
+    if(!src || (h == half && !((uintptr_t)src & 3)))
+        return src;
+    uint8_t *buf = memalign(32, h * 2);
+    if(!buf)
+        return NULL;
+    memcpy(buf, src, half);
+    memset(buf + half, 0x80, h - half);
+    memcpy(buf + h, src + half, half);
+    memset(buf + h + half, 0x80, h - half);
+    printf("dcsplat: realigned a %u-byte stream\n", (unsigned)size);
+    return buf;
+}
+
 static void music_load(void) {
     size_t size = 0, jsize = 0, s2 = 0;
     music_enc[0] = load_asset("music.adpcm", &size);
@@ -2107,7 +2138,13 @@ static void music_load(void) {
     music_enc[1] = load_asset("musicb.adpcm", &s2);
     if(s2 != size)
         music_enc[1] = NULL;
-    music_half = size / 2;
+    size_t h2 = 0;
+    music_enc[0] = align_stereo(music_enc[0], size, &music_half);
+    music_enc[1] = align_stereo(music_enc[1], size, &h2);
+    if(!music_enc[0]) {
+        warn("MUSIC: OUT OF MEMORY");
+        return;
+    }
     music_data = music_enc[0];
     if(snd_stream_init() < 0) {
         warn("SOUND INIT FAILED");
@@ -2119,7 +2156,8 @@ static void music_load(void) {
     jingle_enc[1] = load_asset("jingleb.adpcm", &s2);
     if(s2 != jsize)
         jingle_enc[1] = NULL;
-    jingle_half = jsize / 2;
+    jingle_enc[0] = align_stereo(jingle_enc[0], jsize, &jingle_half);
+    jingle_enc[1] = align_stereo(jingle_enc[1], jsize, &h2);
     jingle_data = jingle_enc[0];
     music_stream = snd_stream_alloc(NULL, SND_STREAM_BUFFER_MAX_ADPCM);
     if(music_stream == SND_STREAM_INVALID) {
@@ -2398,7 +2436,7 @@ static void bench_results(int pass) {
 #endif
         if(music_playing)
             snd_stream_poll(music_stream);
-        pvr_wait_ready();
+        frame_wait();
         pvr_scene_begin();
         pvr_list_begin(PVR_LIST_OP_POLY);
         pvr_prim(&hud_hdr, sizeof(hud_hdr));
@@ -2430,12 +2468,188 @@ static void bench_results(int pass) {
     pvr_set_bg_color(SCENE_BG);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Crash screen: on a CPU exception or a failed assert, paint the cause      */
+/* straight into the framebuffer being displayed and stop. It uses no PVR,   */
+/* no locks, no BIOS font and no printf, so it works however badly things    */
+/* broke. On a TV there's no serial console, so this is the crash log.       */
+/* ------------------------------------------------------------------------ */
+static const char crash_chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:.-/_";
+static const uint16_t crash_font[] = {   /* 3x5, one octal digit per row */
+    075557, 026227, 071747, 071717, 055711, 074717, 074757, 071122, 075757, 075717,
+    025755, 065656, 034443, 065556, 074647, 074644, 034553, 055755, 072227, 011152,
+    055655, 044447, 057755, 065555, 025552, 065644, 025563, 065655, 034216, 072222,
+    055557, 055552, 055775, 055255, 055222, 071247,
+    002020, 000002, 000700, 011244, 000007 };
+static uint16_t *crash_fb;
+static int crash_y;
+
+static void crash_line(const char *str, uint16_t col) {
+    const int s = 3;                      /* 9x15 pixel glyphs, 12 px apart */
+    int x = 24;
+    for(; *str && x < 640 - 12; str++, x += 4 * s) {
+        char c = *str;
+        if(c >= 'a' && c <= 'z')
+            c -= 32;
+        const char *f = strchr(crash_chars, c);
+        if(!f || !c)
+            continue;
+        uint16_t g = crash_font[f - crash_chars];
+        for(int r = 0; r < 5; r++)
+            for(int b = 0; b < 3; b++)
+                if(g >> ((4 - r) * 3 + (2 - b)) & 1)
+                    for(int yy = 0; yy < s; yy++)
+                        for(int xx = 0; xx < s; xx++)
+                            crash_fb[(crash_y + r * s + yy) * 640 + x + b * s + xx] = col;
+    }
+    crash_y += 24;
+}
+
+static char *crash_hex(char *d, uint32_t v) {
+    for(int i = 7; i >= 0; i--)
+        *d++ = "0123456789ABCDEF"[(v >> (i * 4)) & 15];
+    *d = 0;
+    return d;
+}
+
+static void crash_kv(const char *k, uint32_t v) {
+    char buf[40], *d = buf;
+    while(*k)
+        *d++ = *k++;
+    crash_hex(d, v);
+    crash_line(buf, 0xffff);
+}
+
+static void crash_begin(const char *what) {
+    irq_disable();
+    crash_fb = (uint16_t *)(0xa5000000 | (PVR_GET(PVR_FB_ADDR) & 0x7fffff));
+    for(int i = 0; i < 640 * 480; i++)
+        crash_fb[i] = 0x3000;             /* dark red */
+    crash_y = 40;
+    crash_line("DCSPLAT CRASHED - PLEASE PHOTOGRAPH", 0xffe0);
+    crash_y += 8;
+    crash_line(what, 0xfbe0);
+    crash_y += 8;
+}
+
+static void crash_halt(void) {
+    crash_y += 8;
+    crash_line("BUILD " __DATE__, 0x8410);
+    for(;;) { }
+}
+
+/* Likely return addresses: words on the stack that point into our code.
+   Look each one up with $KOS_ADDR2LINE -f -e dcsplat.elf <address>. */
+static void crash_stack(uint32_t sp_addr) {
+    char buf[2][64], *d = buf[0];
+    const uint32_t *sp = (const uint32_t *)(sp_addr & ~3u);
+    int found = 0;
+    for(int i = 0; i < 512 && found < 8; i++) {
+        uint32_t w = sp[i];
+        if(w >= 0x8c010000 && w < (uint32_t)&_etext && !(w & 1)) {
+            d = crash_hex(d, w);
+            *d++ = ' ';
+            if(++found == 4) {
+                *d = 0;
+                d = buf[1];
+            }
+        }
+    }
+    *d = 0;
+    if(found < 4)
+        buf[1][0] = 0;
+    crash_line("STACK", 0xffff);
+    crash_line(buf[0], 0xffff);
+    crash_line(buf[1], 0xffff);
+}
+
+static void crash_exception(irq_t code, irq_context_t *ctx, void *data) {
+    (void)data;
+    uint32_t evt = code == EXC_DOUBLE_FAULT ? *(volatile uint32_t *)0xff000024 : code;
+    const char *name = "CPU EXCEPTION";
+    switch(evt) {
+        case 0x0e0: name = "ADDRESS ERROR ON READ"; break;
+        case 0x100: name = "ADDRESS ERROR ON WRITE"; break;
+        case 0x180: name = "ILLEGAL INSTRUCTION"; break;
+        case 0x1a0: name = "ILLEGAL SLOT INSTRUCTION"; break;
+        case 0x040: case 0x060: name = "TLB MISS"; break;
+        case 0x0a0: case 0x0c0: name = "PROTECTION VIOLATION"; break;
+        case 0x120: name = "FPU EXCEPTION"; break;
+    }
+    crash_begin(name);
+    if(code == EXC_DOUBLE_FAULT)
+        crash_line("DOUBLE FAULT", 0xfbe0);
+    crash_kv("EVENT ", evt);
+    crash_kv("PC    ", ctx->pc);
+    crash_kv("PR    ", ctx->pr);
+    crash_kv("ADDR  ", *(volatile uint32_t *)0xff00000c);   /* TEA */
+    crash_kv("SP    ", ctx->r[15]);
+    crash_kv("R4    ", ctx->r[4]);
+    crash_kv("R5    ", ctx->r[5]);
+    crash_stack(ctx->r[15]);
+    crash_halt();
+}
+
+static void crash_assert(const char *file, int line, const char *expr, const char *msg, const char *func) {
+    (void)func;
+    crash_begin("ASSERT FAILED");
+    const char *b = strrchr(file, '/');
+    crash_line(b ? b + 1 : file, 0xffff);
+    char num[24] = "LINE ", *d = num + 5, tmp[12];
+    int n = 0;
+    do { tmp[n++] = '0' + line % 10; line /= 10; } while(line > 0 && n < 10);
+    while(n)
+        *d++ = tmp[--n];
+    *d = 0;
+    crash_line(num, 0xffff);
+    crash_line(expr ? expr : "", 0xffff);
+    crash_line(msg ? msg : "", 0xffff);
+    crash_halt();
+}
+
+/* Watchdog thread: if no frame starts for 10 s (20 s before the first one,
+   while loading), show where the main thread is stuck. It can't catch a
+   hang with interrupts off, but then the thread scheduler is stuck too. */
+static kthread_t *main_thread;
+static void *watchdog(void *arg) {
+    (void)arg;
+    uint32_t last = heartbeat;
+    int still = 0;
+    for(;;) {
+        thd_sleep(1000);
+        if(heartbeat != last) {
+            last = heartbeat;
+            still = 0;
+            continue;
+        }
+        if(++still < (last ? 10 : 20))
+            continue;
+        const irq_context_t *c = &main_thread->context;
+        crash_begin(last ? "HUNG - NO NEW FRAME FOR 10 S" : "HUNG BEFORE THE FIRST FRAME");
+        crash_kv("FRAMES ", last);
+        crash_kv("PC    ", c->pc);
+        crash_kv("PR    ", c->pr);
+        crash_kv("SP    ", c->r[15]);
+        crash_stack(c->r[15]);
+        crash_halt();
+    }
+    return NULL;
+}
+
+static void crash_install(void) {
+    irq_set_handler(EXC_UNHANDLED_EXC, crash_exception, NULL);
+    irq_set_handler(EXC_DOUBLE_FAULT, crash_exception, NULL);
+    assert_set_handler(crash_assert);
+    main_thread = thd_get_current();
+    thd_create(1, watchdog, NULL);
+}
+
 /* Something essential failed: say so on screen, forever. */
 static void fatal_screen(const char *msg) {
     printf("FATAL: %s\n", msg);
     pvr_set_bg_color(TITLE_BG);
     for(;;) {
-        pvr_wait_ready();
+        frame_wait();
         pvr_scene_begin();
         pvr_list_begin(PVR_LIST_OP_POLY);
         pvr_prim(&hud_hdr, sizeof(hud_hdr));
@@ -2530,6 +2744,7 @@ static int shots_update(float dt) {
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
+    crash_install();
 
 #ifdef DCSPLAT_DIAG
     dbgio_dev_select("fb");
@@ -2596,6 +2811,14 @@ int main(int argc, char **argv) {
        A dark slate background so the text and its shadow read clearly. */
     pvr_set_bg_color(TITLE_BG);
     DIAG("jingle_play");
+#ifdef DCSPLAT_CRASH_TEST          /* check the crash screen: 1 assert, 2 illegal instruction, 3 hang */
+    if(DCSPLAT_CRASH_TEST == 1)
+        assert_msg(0, "crash screen test");
+    else if(DCSPLAT_CRASH_TEST == 2)
+        __asm__ volatile(".word 0xfffd");
+    else
+        for(volatile int spin = 1; spin; ) { }
+#endif
     jingle_play();
     PROBE(8);
     DIAG("title loop");
@@ -2626,7 +2849,7 @@ int main(int argc, char **argv) {
         static int tf;
         if(tf < 3) DIAG("frame %d: wait_ready", tf);
         DIAG_STAGE("WAIT READY");
-        pvr_wait_ready();
+        frame_wait();
         DIAG_STAGE("DRAWING");
         if(tf < 3) DIAG("frame %d: scene_begin", tf);
         pvr_scene_begin();
@@ -2648,12 +2871,12 @@ int main(int argc, char **argv) {
     /* screenshot tour: grab the title screen first */
     pvr_set_bg_color(TITLE_BG);
     for(float t = 0.0f; t < 2.6f; t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f) {
-        pvr_wait_ready();
+        frame_wait();
         pvr_scene_begin();
         render_title(t < 1.4f ? t : 1.4f);    /* 1.4 s: text shown, PRESS START lit */
         pvr_scene_finish();
     }
-    pvr_wait_ready();
+    frame_wait();
     dump_front_buffer("title");
     pvr_set_bg_color(SCENE_BG);
 #endif
@@ -2696,7 +2919,7 @@ int main(int argc, char **argv) {
         pvr_stats_t stats;
         pvr_get_stats(&stats);
 
-        pvr_wait_ready();
+        frame_wait();
         pvr_set_presort_mode(sort_mode);
         pvr_scene_begin();
         camera_setup();
