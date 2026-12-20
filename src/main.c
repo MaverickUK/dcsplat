@@ -170,9 +170,10 @@ enum { LIGHT_OFF, LIGHT_FOG, LIGHT_GLOW, LIGHT_DIFFUSE, LIGHT_DIFFUSE_FOG, LIGHT
 static const char *const light_names[LIGHT_MODES] = {
     "BAKED", "FOG HEADLAMP", "POINT GLOW", "DIFFUSE", "DIFFUSE + FOG"
 };
-/* Off by default: the captured colours as they are, with no relighting
-   work on the CPU and no light marker to draw. Y cycles the lit modes. */
-static int light_mode = LIGHT_OFF;
+/* Diffuse by default. On the console it costs nothing you can see: the
+   PowerVR's fill rate sets the frame rate, and relighting is CPU work
+   (about 3 ms) done while the PowerVR draws the previous frame. */
+static int light_mode = LIGHT_DIFFUSE;
 static int music_variant;                 /* 0 = encoding A, 1 = B (see music_load) */
 static uint32_t *lit_cols;                /* cached diffuse colours, see update_lighting() */
 static int lit_phase, lit_valid;
@@ -224,6 +225,7 @@ static int detail_level = DETAIL_DEFAULT;
 static int detail_cap = MAX_SPLATS;
 static int director_on = 1;               /* automatic camera; manual input turns it off */
 static int show_hud = 1;
+static uint32_t hud_toggles;              /* shown in the HUD: tells a flaky B button from lost frames */
 static int size_mode;                     /* 0 = 1x, 1 = 0.5x, 2 = 0.25x */
 static const float size_mul[3] = { 1.0f, 0.5f, 0.25f };
 
@@ -2036,8 +2038,14 @@ static void render_hud(const pvr_stats_t *st) {
             snprintf(line, sizeof(line), "SIZE X%.2f", (double)size_mul[size_mode]);
             hud_text(16, 178, line, 0xff80c0ff);
         }
+        /* IN: times the HUD was switched (B). ERR: the PVR's error interrupts
+           since start-up (ISP, strip, parameter, OPB, TA input, TA overflow). */
+        snprintf(line, sizeof(line), "IN %lu  ERR %lu %lu %lu %lu %lu %lu", (unsigned long)hud_toggles,
+                 (unsigned long)pvr_errs[0], (unsigned long)pvr_errs[1], (unsigned long)pvr_errs[2],
+                 (unsigned long)pvr_errs[3], (unsigned long)pvr_errs[4], (unsigned long)pvr_errs[5]);
+        hud_text(16, size_mode ? 196 : 178, line, 0xff80c0ff);
         if(warn_text[0])
-            hud_text(16, 196, warn_text, 0xffff6060);
+            hud_text(16, 214, warn_text, 0xffff6060);
 #ifdef DCSPLAT_DIAG
         for(int i = 0; i < diag_n; i++)
             hud_text(330, 16 + i * 16, diag_log[i], 0xff80ff80);
@@ -2369,8 +2377,10 @@ static int handle_input(void) {
             music_on = !music_on;
             b_used = 1;
         }
-        if(!(now & CONT_B) && b_held && !b_used)
+        if(!(now & CONT_B) && b_held && !b_used) {
             show_hud = !show_hud;
+            hud_toggles++;
+        }
         b_held = (now & CONT_B) != 0;
     }
     /* X: tap for the glass case, hold for the splat extent (A/B) */
@@ -2474,7 +2484,7 @@ static void bench_start(void) {
     bench_t = 0.0f;
     director_on = 0;
     show_hud = 1;
-    light_mode = LIGHT_OFF;                 /* the default, as people will see it */
+    light_mode = LIGHT_DIFFUSE;             /* the default, as people will see it */
     show_case = 1;
     size_mode = 0;
     set_extent(SIGMA_K);

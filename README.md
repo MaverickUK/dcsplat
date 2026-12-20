@@ -114,7 +114,7 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | B (hold 1 s) | Music on/off |
 | X (tap) | Glass case on/off |
 | X (hold 1 s) | Splat extent 2.5σ ↔ 2.0σ (about 35% less fill) |
-| Y (tap) | Light mode (off by default: the cheapest) |
+| Y (tap) | Light mode |
 | Y (hold 1 s) | Music encoding A ↔ B (disc only; see below) |
 | Y on the title screen | Benchmark |
 | Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
