@@ -30,8 +30,24 @@
    screen through KOS's framebuffer console, to find where start-up stalls on
    real hardware. They stay visible until the first frame is fully drawn. */
 #ifdef DCSPLAT_DIAG
-#define DIAG(...) do { printf(__VA_ARGS__); printf("\n"); } while(0)
+/* ...and kept in a log that the title screen draws each frame, with a live
+   line of counters, so it stays readable once the PowerVR owns the screen. */
+#define DIAG_LINES 14
+static char diag_log[DIAG_LINES][44];
+static int diag_n;
+static const char *diag_stage = "";
+static void diag_add(const char *msg) {
+    if(diag_n == DIAG_LINES) {
+        memmove(diag_log[0], diag_log[1], sizeof(diag_log[0]) * (DIAG_LINES - 1));
+        diag_n--;
+    }
+    snprintf(diag_log[diag_n++], sizeof(diag_log[0]), "%.43s", msg);
+}
+#define DIAG(...) do { char _m[96]; snprintf(_m, sizeof(_m), __VA_ARGS__); \
+                       printf("%s\n", _m); diag_add(_m); } while(0)
+#define DIAG_STAGE(s) (diag_stage = (s))
 #else
+#define DIAG_STAGE(s) do { } while(0)
 #define DIAG(...) do { } while(0)
 #endif
 
@@ -1684,7 +1700,11 @@ static void hud_text_centred(float y, const char *str, uint32_t col) {
     hud_text(SCREEN_W * 0.5f - (strlen(str) * 12.0f - 3.0f) * 0.5f, y, str, col);
 }
 
+#ifdef DCSPLAT_DIAG
+#define TITLE_SECONDS 60.0f                /* time to read the diagnostics */
+#else
 #define TITLE_SECONDS 10.0f
+#endif
 static const char *const title_url = "GITHUB.COM/MAVERICKUK/DCSPLAT";
 
 /* One title-screen frame. */
@@ -1692,6 +1712,16 @@ static void render_title(float t) {
     float fade = t < 1.0f ? t : 1.0f;
     pvr_list_begin(PVR_LIST_OP_POLY);
     pvr_prim(&hud_hdr, sizeof(hud_hdr));
+#ifdef DCSPLAT_DIAG
+    {
+        static int frames;
+        char line[64];
+        for(int i = 0; i < diag_n; i++)
+            hud_text(8, 8 + i * 16, diag_log[i], 0xff80ff80);
+        snprintf(line, sizeof(line), "FRAME %d  T %.1f  LAST %s", ++frames, (double)t, diag_stage);
+        hud_text(8, 8 + DIAG_LINES * 16 + 4, line, 0xffffff60);
+    }
+#endif
     if(t > 0.6f) {
         hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xffc0cad6);
         hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xfff0f4f8);
@@ -1793,6 +1823,10 @@ static void render_hud(const pvr_stats_t *st) {
         }
         if(warn_text[0])
             hud_text(16, 196, warn_text, 0xffff6060);
+#ifdef DCSPLAT_DIAG
+        for(int i = 0; i < diag_n; i++)
+            hud_text(330, 16 + i * 16, diag_log[i], 0xff80ff80);
+#endif
         snprintf(line, sizeof(line), "%d/%d %s", scene_index + 1, scene_count, scene_title);
         hud_text(16, 430, line, 0xffffe070);
         hud_text(16, 448, "GAUSSIAN SPLATTING ON SH4 + PVR2", 0xff90a0b0);
@@ -2473,11 +2507,15 @@ int main(int argc, char **argv) {
         if((any && !held && t > 0.5f) || t > TITLE_SECONDS)
             break;
         held = any;
+        DIAG_STAGE("SOUND POLL");
         if(music_playing)
             snd_stream_poll(music_stream);  /* keep the jingle fed */
+        DIAG_STAGE("SOUND POLL DONE");
         static int tf;
         if(tf < 3) DIAG("frame %d: wait_ready", tf);
+        DIAG_STAGE("WAIT READY");
         pvr_wait_ready();
+        DIAG_STAGE("DRAWING");
         if(tf < 3) DIAG("frame %d: scene_begin", tf);
         pvr_scene_begin();
         if(tf < 3) DIAG("frame %d: render_title", tf);
