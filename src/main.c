@@ -693,6 +693,58 @@ static void make_plaque(const char *title) {
     free(mask); free(tmp); free(h); free(col); free(bump);
 }
 
+/* Hardware probe (-DDCSPLAT_PROBE): after each start-up step, ~1.5 s of
+   known-good frames drawn exactly like KOS's plasma example (solid quads
+   through pvr_prim): a full-screen colour per step and one white bar per
+   step number. The step whose bars are the last to appear broke drawing. */
+#ifdef DCSPLAT_PROBE
+static pvr_poly_hdr_t probe_hdr;
+static int probe_ready;
+static void probe_vert(float x, float y, uint32_t col, int last) {
+    static pvr_vertex_t v __attribute__((aligned(32)));
+    v.flags = last ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    v.x = x; v.y = y; v.z = 10.0f; v.u = 0.0f; v.v = 0.0f;
+    v.argb = col; v.oargb = 0;
+    pvr_prim(&v, sizeof(v));
+}
+static void probe_quad(float x, float y, float w, float h, uint32_t col) {
+    probe_vert(x, y, col, 0);
+    probe_vert(x + w, y, col, 0);
+    probe_vert(x, y + h, col, 0);
+    probe_vert(x + w, y + h, col, 1);
+}
+static void probe(int step) {
+    static const uint32_t cols[10] = { 0xffc02020, 0xffe07010, 0xffc0b000, 0xff20a030, 0xff10a0b0,
+                                       0xff2040d0, 0xff7030c0, 0xffc030a0, 0xff808080, 0xff604020 };
+    if(!probe_ready) {
+        pvr_poly_cxt_t c;
+        pvr_poly_cxt_col(&c, PVR_LIST_OP_POLY);
+        c.gen.culling = PVR_CULLING_NONE;
+        pvr_poly_compile(&probe_hdr, &c);
+        probe_ready = 1;
+    }
+    printf("probe step %d\n", step);
+    uint64_t t0 = timer_ms_gettime64();
+    while(timer_ms_gettime64() - t0 < 1500) {
+        pvr_wait_ready();
+        pvr_scene_begin();
+        pvr_list_begin(PVR_LIST_OP_POLY);
+        pvr_prim(&probe_hdr, sizeof(probe_hdr));
+        probe_quad(0, 0, SCREEN_W, SCREEN_H, cols[step % 10]);
+        for(int i = 0; i < step; i++)
+            probe_quad(40 + i * 60, 190, 40, 100, 0xffffffff);
+        pvr_list_finish();
+        if(PT_LIST_ON) { pvr_list_begin(PVR_LIST_PT_POLY); pvr_list_finish(); }
+        pvr_list_begin(PVR_LIST_TR_POLY);
+        pvr_list_finish();
+        pvr_scene_finish();
+    }
+}
+#define PROBE(n) probe(n)
+#else
+#define PROBE(n) do { } while(0)
+#endif
+
 static void setup_pvr(void) {
     /* Hardware bisection switches (real console shows only an empty frame):
        DCSPLAT_PVR_DEFAULTS  KOS's default setup (no punch-through, 512 KB
@@ -713,9 +765,11 @@ static void setup_pvr(void) {
     DIAG("pvr_init");
     pvr_init(&params);
     DIAG("pvr_init done");
+    PROBE(1);
     pvr_set_bg_color(SCENE_BG);
 
     make_gauss_texture();
+    PROBE(2);
 
     pvr_sprite_cxt_t scxt;
     pvr_sprite_cxt_txr(&scxt, PVR_LIST_TR_POLY,
@@ -752,6 +806,7 @@ static void setup_pvr(void) {
 
     DIAG("marble textures");
     make_marble_textures();
+    PROBE(3);
     pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_BUMP | PVR_TXRFMT_TWIDDLED,
                      MARBLE, MARBLE, marble_bump, PVR_FILTER_NONE);
     cxt.gen.culling = PVR_CULLING_NONE;
@@ -833,6 +888,7 @@ static void setup_pvr(void) {
     if(has_case)
         make_plaque(scene_title);
     apply_fog();
+    PROBE(4);
 }
 
 /* Fog for the headlamp modes: black fog that starts just in front of the
@@ -2499,12 +2555,14 @@ int main(int argc, char **argv) {
         fatal_screen("OUT OF MEMORY");
     DIAG("find_scenes");
     find_scenes();
+    PROBE(5);
     DIAG("found %d scenes", scene_count);
     if(!scene_count)
         fatal_screen("NO SCENES FOUND ON CD OR ROMDISK");
     scene_index = -1;
     change_scene(+1);
     DIAG("scene loaded: %d", scene_index);
+    PROBE(6);
     if(scene_index < 0)
         fatal_screen("NO SCENE WOULD LOAD");
     for(int i = 0; i < scene_count; i++) {   /* short names for the benchmark table */
@@ -2524,6 +2582,7 @@ int main(int argc, char **argv) {
     DIAG("music_load");
     music_load();
     DIAG("music %s, jingle %s", music_data ? "ok" : "none", jingle_data ? "ok" : "none");
+    PROBE(7);
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
            "Dpad L/R=scene Dpad U/D=splat count Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
@@ -2538,7 +2597,9 @@ int main(int argc, char **argv) {
     pvr_set_bg_color(TITLE_BG);
     DIAG("jingle_play");
     jingle_play();
+    PROBE(8);
     DIAG("title loop");
+    PROBE(9);
     for(;;) {
 #ifdef DCSPLAT_SKIP_TITLE
         break;                              /* hardware test: straight to the demo */
