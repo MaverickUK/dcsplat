@@ -2278,9 +2278,17 @@ static void music_load(void) {
 }
 
 /* Title: start the stream on the jingle. */
+static uint64_t jingle_end_ms;            /* when the jingle has finished playing */
+static int music_deferred;                /* music_start waits for the jingle */
+static void music_begin(void);
+
 static void __attribute__((unused)) jingle_play(void) {
     if(!music_data || !jingle_data || music_playing)
         return;
+    /* two ADPCM samples a byte; plus the stream's prefill latency */
+    jingle_end_ms = timer_ms_gettime64() + (uint64_t)jingle_half * 2 * 1000 / MUSIC_RATE + 300;
+    printf("dcsplat: jingle from %lu ms to %lu ms\n", (unsigned long)timer_ms_gettime64(),
+           (unsigned long)jingle_end_ms);
     music_src = SRC_JINGLE;
     jingle_pos = 0;
     snd_stream_volume(music_stream, JINGLE_VOL);
@@ -2294,6 +2302,18 @@ static void __attribute__((unused)) jingle_play(void) {
 static void __attribute__((unused)) music_start(void) {
     if(!music_data)
         return;
+    /* Leaving the title early mustn't cut the jingle off: let it finish
+       (its last 2.5 s fade out on their own) and start the music after. */
+    if(music_playing && music_src != SRC_MUSIC && timer_ms_gettime64() < jingle_end_ms) {
+        music_deferred = 1;
+        return;
+    }
+    music_begin();
+}
+
+static void music_begin(void) {
+    printf("dcsplat: music begins at %lu ms\n", (unsigned long)timer_ms_gettime64());
+    music_deferred = 0;
     snd_stream_volume(music_stream, 0);
     music_sent = 0;
     music_fade = 0.0f;
@@ -2327,6 +2347,11 @@ static void music_update(float dt) {
     if(!music_playing)
         return;
     snd_stream_poll(music_stream);
+    if(music_deferred) {
+        if(timer_ms_gettime64() < jingle_end_ms)
+            return;                         /* the jingle is still playing out */
+        music_begin();
+    }
     float target = music_on ? 1.0f : 0.0f;
     if(music_fade < target) music_fade = fminf(target, music_fade + dt / 4.0f);
     else if(music_fade > target) music_fade = fmaxf(target, music_fade - dt);
