@@ -110,6 +110,7 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | Button | Action |
 |---|---|
 | A | Automatic camera on/off (stick or triggers take over) |
+| A (hold 1 s) | Resolution 640×480 ↔ 320×240 (a quarter of the pixels for the fill-rate-bound PowerVR) |
 | B (tap) | On-screen stats on/off |
 | B (hold 1 s) | Music on/off |
 | X (tap) | Glass case on/off |

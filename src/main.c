@@ -64,8 +64,14 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 #define DR_COMMIT(p) pvr_dr_commit(p)
 #endif
 
-#define SCREEN_W 640.0f
-#define SCREEN_H 480.0f
+/* Resolution: 640x480, or 320x240 (hold A) for a quarter of the pixels on
+   the fill-rate-bound PowerVR. 3D projects at the real size (SCREEN_W/H,
+   focal); 2D (HUD, title, logo) is laid out in 640x480 and scaled. */
+static float res_scale = 1.0f;
+static int lowres;
+#define SCREEN_W (640.0f * res_scale)
+#define SCREEN_H (480.0f * res_scale)
+#define VIRT_W 640.0f
 #define MAX_SPLATS 16000
 #define BYTES_PER_SPLAT (32 + 64)         /* sprite header + sprite */
 #define SIGMA_K 2.5f                      /* quad half-size, in standard deviations */
@@ -75,7 +81,7 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 /* Hardware self-test: the PVR is set up once per configuration in turn. */
 typedef struct {
     const char *name; int op, tr, pt, vbuf, ovf, sort; float sigma;
-    int tex, filter; float clamp;
+    int tex, filter; float clamp; int lowres;
 } pvrtest_cfg_t;
 #define PVRTEST_VBUF (MAX_SPLATS * BYTES_PER_SPLAT + 320 * 1024)
 #define PVRTEST_PVR PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 12, 1
@@ -83,12 +89,14 @@ typedef struct {
    Round 2: presort is 4-5x faster; the PowerVR is fill-rate bound.
    Round 3: ways to cut fill, each against the baseline, camera held still. */
 static const pvrtest_cfg_t pvrtest_cfgs[] = {
-    { "BASE",     PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 1e9f },
-    { "2.0 SIG",  PVRTEST_PVR, 2.0f, 64, PVR_FILTER_BILINEAR, 1e9f },
-    { "TEX 16",   PVRTEST_PVR, 2.5f, 16, PVR_FILTER_BILINEAR, 1e9f },
-    { "POINT",    PVRTEST_PVR, 2.5f, 64, PVR_FILTER_NONE,     1e9f },
-    { "CLAMP 48", PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 48.0f },
-    { "ALL 4",    PVRTEST_PVR, 2.0f, 16, PVR_FILTER_NONE,     48.0f },
+    { "BASE",     PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 1e9f,  0 },
+    { "2.0 SIG",  PVRTEST_PVR, 2.0f, 64, PVR_FILTER_BILINEAR, 1e9f,  0 },
+    { "TEX 16",   PVRTEST_PVR, 2.5f, 16, PVR_FILTER_BILINEAR, 1e9f,  0 },
+    { "POINT",    PVRTEST_PVR, 2.5f, 64, PVR_FILTER_NONE,     1e9f,  0 },
+    { "CLAMP 48", PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 48.0f, 0 },
+    { "ALL 4",    PVRTEST_PVR, 2.0f, 16, PVR_FILTER_NONE,     48.0f, 0 },
+    { "320X240",  PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 1e9f,  1 },
+    { "320+ALL4", PVRTEST_PVR, 2.0f, 16, PVR_FILTER_NONE,     24.0f, 1 },
 };
 #define PVRTEST_CFGS (int)(sizeof(pvrtest_cfgs) / sizeof(pvrtest_cfgs[0]))
 static int pvrtest_ci;
@@ -170,7 +178,7 @@ static pvr_ptr_t gauss_tex;
 /* Camera (orbit around a target). */
 static float cam_az = 0.6f, cam_el = 0.3f, cam_dist = 10.0f;
 static float cam_ty = 1.3f;
-static const float focal = 554.0f;       /* 60 degree vertical-ish FOV at 640x480 */
+#define focal (554.0f * res_scale)       /* 60 degree vertical-ish FOV */
 
 /* Lighting experiments, cycled with Y. */
 enum { LIGHT_OFF, LIGHT_FOG, LIGHT_GLOW, LIGHT_DIFFUSE, LIGHT_DIFFUSE_FOG, LIGHT_MODES };
@@ -982,6 +990,20 @@ static void setup_pvr(void) {
     PROBE(4);
 }
 
+/* Switch between 640x480 and 320x240: the PVR is shut down, the video mode
+   changed, and everything in VRAM made again. */
+static void set_resolution(int low) {
+    if(low == lowres)
+        return;
+    pvr_shutdown();
+    vid_set_mode(low ? DM_320x240 : DM_640x480, PM_RGB565);
+    lowres = low;
+    res_scale = low ? 0.5f : 1.0f;
+    setup_pvr();
+    pvr_set_bg_color(SCENE_BG);
+    printf("dcsplat: %dx%d\n", low ? 320 : 640, low ? 240 : 480);
+}
+
 /* Fog for the headlamp modes: black fog that starts just in front of the
    scene and swallows everything beyond it, so only what is near the camera
    stays lit. Costs the PowerVR nothing extra. */
@@ -1096,7 +1118,7 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
     const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
     const float k = sigma_k * size_mul[size_mode];   /* quad half-size in sigmas */
     const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
-    const float max_r = 220.0f;                      /* skip splats this big: fill-rate killers */
+    const float max_r = 220.0f * res_scale;          /* skip splats this big: fill-rate killers */
     const pvr_sprite_hdr_t *hdr =
         (mode == LIGHT_FOG || mode == LIGHT_DIFFUSE_FOG) ? &hdr_fog :
         (mode == LIGHT_GLOW) ? &hdr_spec : &hdr_plain;
@@ -1844,6 +1866,8 @@ static void render_splats(void) {
 /* A textured screen-space sprite: centre, half-axes a and b, colour. */
 static void emit_sprite(const pvr_sprite_hdr_t *hdr, float cx, float cy, float z,
                         float ax, float ay, float bx, float by, uint32_t col) {
+    const float r = res_scale;              /* laid out at 640x480 */
+    cx *= r; cy *= r; ax *= r; ay *= r; bx *= r; by *= r;
     const uint32_t *hs = (const uint32_t *)hdr;
     uint32_t *h = (uint32_t *)DR_TARGET();
     h[0] = hs[0]; h[1] = hs[1]; h[2] = hs[2]; h[3] = hs[3];
@@ -1895,7 +1919,7 @@ static void draw_watermark(float t) {
 static void hud_text(float x, float y, const char *str, uint32_t col);
 
 static void hud_text_centred(float y, const char *str, uint32_t col) {
-    hud_text(SCREEN_W * 0.5f - (strlen(str) * 12.0f - 3.0f) * 0.5f, y, str, col);
+    hud_text(VIRT_W * 0.5f - (strlen(str) * 12.0f - 3.0f) * 0.5f, y, str, col);
 }
 
 #ifdef DCSPLAT_DIAG
@@ -1924,7 +1948,7 @@ static void render_title(float t) {
         hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xffc0cad6);
         hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xfff0f4f8);
         hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xfff0f4f8);
-        hud_text_centred(388, "HOLD: B MUSIC  X EXTENT  Y CODEC  START SORT", 0xfff0f4f8);
+        hud_text_centred(388, "HOLD: A 320X240  B MUSIC  X EXTENT  Y CODEC  START SORT", 0xfff0f4f8);
         hud_text_centred(416, title_url, 0xffffc83d);
         if(((int)(t * 2.0f)) & 1)
             hud_text_centred(446, "PRESS START    Y FOR BENCHMARK", 0xffffffff);
@@ -1936,8 +1960,8 @@ static void render_title(float t) {
     if(PT_LIST_ON) pvr_list_finish();
     pvr_list_begin(PVR_LIST_TR_POLY);
 #ifndef DCSPLAT_NO_TITLE_TR                 /* hardware test: no sprites on the title */
-    draw_logo_mark(SCREEN_W * 0.5f, 140.0f, 190.0f, t, fade);
-    draw_wordmark(SCREEN_W * 0.5f, 268.0f, 380.0f, fade);
+    draw_logo_mark(VIRT_W * 0.5f, 140.0f, 190.0f, t, fade);
+    draw_wordmark(VIRT_W * 0.5f, 268.0f, 380.0f, fade);
 #endif
     pvr_list_finish();
 }
@@ -1973,6 +1997,7 @@ static uint16_t glyph_bits(char ch) {
 }
 
 static void hud_quad(float x, float y, float w, float h, uint32_t col) {
+    x *= res_scale; y *= res_scale; w *= res_scale; h *= res_scale;   /* laid out at 640x480 */
     const float z = 100.0f;                    /* in front of everything */
     emit(x, y, z, 0, 0, col, PVR_CMD_VERTEX);
     emit(x + w, y, z, 0, 0, col, PVR_CMD_VERTEX);
@@ -2049,8 +2074,8 @@ static void render_hud(const pvr_stats_t *st) {
         snprintf(line, sizeof(line), "CAMERA %s", director_on ? director_shot_name() : "MANUAL");
         hud_text(16, 124, line, 0xff80c0ff);
         hud_text(16, 142, sort_mode ? "SORT CPU PRESORT" : "SORT PVR AUTOSORT", 0xff80c0ff);
-        snprintf(line, sizeof(line), "EXTENT %.1f SIGMA  MUSIC %c", (double)sigma_k,
-                 music_variant ? 'B' : 'A');
+        snprintf(line, sizeof(line), "EXTENT %.1f SIGMA  MUSIC %c  %s", (double)sigma_k,
+                 music_variant ? 'B' : 'A', lowres ? "320X240" : "640X480");
         hud_text(16, 160, line, 0xff80c0ff);
         if(size_mode) {
             snprintf(line, sizeof(line), "SIZE X%.2f", (double)size_mul[size_mode]);
@@ -2406,9 +2431,21 @@ static int handle_input(void) {
     const uint32_t reset = CONT_A | CONT_B | CONT_X | CONT_Y | CONT_START;
     if((now & reset) == reset)
         return 1;                           /* A+B+X+Y+Start: the Dreamcast soft reset */
-    if(pressed & CONT_A) {
-        director_on = !director_on;
-        if(director_on) director_reset();  /* carry on from where the camera is */
+    /* A: tap for the automatic camera, hold for a second for 320x240 */
+    {
+        static uint64_t a_down;
+        static int a_used, a_held;
+        uint64_t t = timer_ms_gettime64();
+        if(pressed & CONT_A) { a_down = t; a_used = 0; }
+        if((now & CONT_A) && !a_used && t - a_down > 900) {
+            set_resolution(!lowres);
+            a_used = 1;
+        }
+        if(!(now & CONT_A) && a_held && !a_used) {
+            director_on = !director_on;
+            if(director_on) director_reset();  /* carry on from where the camera is */
+        }
+        a_held = (now & CONT_A) != 0;
     }
     /* B: tap for the HUD, hold for a second to switch the music on/off */
     {
@@ -2644,15 +2681,17 @@ static const uint16_t crash_font[] = {   /* 3x5, one octal digit per row */
     002020, 000002, 000700, 011244, 000007 };
 static uint16_t *crash_fb;
 static int crash_y, crash_scale = 3;      /* 3: 9x15 glyphs 12 px apart; 2: 6x10, 8 apart */
+static int crash_w = 640, crash_h = 480;  /* the displayed mode; at 320x240 all is halved */
+#define CRASH_GAP(n) ((n) * crash_w / 640)
 static const char *crash_title = "DCSPLAT CRASHED - PLEASE PHOTOGRAPH";
 #ifdef DCSPLAT_PVRTEST
 static void pvrtest_table(void);
 #endif
 
 static void crash_line(const char *str, uint16_t col) {
-    const int s = crash_scale;
-    int x = s == 3 ? 24 : 8;
-    for(; *str && x < 640 - 12; str++, x += 4 * s) {
+    const int s = crash_w == 640 ? crash_scale : crash_scale == 3 ? 2 : 1;
+    int x = CRASH_GAP(crash_scale == 3 ? 24 : 8);
+    for(; *str && x < crash_w - 4 * s; str++, x += 4 * s) {
         char c = *str;
         if(c >= 'a' && c <= 'z')
             c -= 32;
@@ -2665,9 +2704,9 @@ static void crash_line(const char *str, uint16_t col) {
                 if(g >> ((4 - r) * 3 + (2 - b)) & 1)
                     for(int yy = 0; yy < s; yy++)
                         for(int xx = 0; xx < s; xx++)
-                            crash_fb[(crash_y + r * s + yy) * 640 + x + b * s + xx] = col;
+                            crash_fb[(crash_y + r * s + yy) * crash_w + x + b * s + xx] = col;
     }
-    crash_y += s == 3 ? 24 : 14;
+    crash_y += CRASH_GAP(crash_scale == 3 ? 24 : 14);
 }
 
 /* v in decimal, right-aligned in w characters */
@@ -2700,15 +2739,19 @@ static void crash_kv(const char *k, uint32_t v) {
 
 static void crash_begin(const char *what) {
     irq_disable();
+    /* Draw at whatever mode is showing (no vid_set_mode here: it logs,
+       which can stall with interrupts off). */
+    crash_w = vid_mode->width == 320 ? 320 : 640;
+    crash_h = crash_w == 320 ? 240 : 480;
     crash_fb = (uint16_t *)(0xa5000000 | (PVR_GET(PVR_FB_ADDR) & 0x7fffff));
-    for(int i = 0; i < 640 * 480; i++)
+    for(int i = 0; i < crash_w * crash_h; i++)
         crash_fb[i] = 0x3000;             /* dark red */
-    crash_y = what ? 40 : 16;
+    crash_y = CRASH_GAP(what ? 40 : 16);
     crash_line(crash_title, 0xffe0);
-    crash_y += 8;
+    crash_y += CRASH_GAP(8);
     if(what) {
         crash_line(what, 0xfbe0);
-        crash_y += 8;
+        crash_y += CRASH_GAP(8);
     }
 }
 
@@ -2716,7 +2759,7 @@ static void crash_halt(void) {
 #ifdef DCSPLAT_PVRTEST
     pvrtest_table();
 #endif
-    crash_y += 8;
+    crash_y += CRASH_GAP(8);
     crash_line("BUILD " __DATE__, 0x8410);
     for(;;) { }
 }
@@ -2935,8 +2978,7 @@ static int shots_update(float dt) {
 typedef struct { const char *name; float secs; int splats, scene; } pvrtest_stage_t;
 /* plush (scene 1) and the splat garden (scene 2), from their default cameras */
 static const pvrtest_stage_t pvrtest_stages[] = {
-    { "PL4K", 3.0f, 4000, 0 }, { "PLALL", 3.5f, -2, 0 },
-    { "GD4K", 3.0f, 4000, 1 }, { "GDALL", 3.5f, -2, 1 },
+    { "PL4K", 3.0f, 4000, 0 }, { "PLALL", 3.5f, -2, 0 }, { "GDALL", 3.5f, -2, 1 },
 };
 #define PVRTEST_STAGES (int)(sizeof(pvrtest_stages) / sizeof(pvrtest_stages[0]))
 typedef struct { uint32_t frames, renders, timeouts, errs[6], vtx, ovf, rnd_ms; int done; } pvrtest_res_t;
@@ -2986,6 +3028,11 @@ static void pvrtest_run(void) {
         if(c > 0) {
             pvr_shutdown();
             pvrtest_ci = c;
+            if(pvrtest_cfgs[c].lowres != lowres) {
+                lowres = pvrtest_cfgs[c].lowres;
+                res_scale = lowres ? 0.5f : 1.0f;
+                vid_set_mode(lowres ? DM_320x240 : DM_640x480, PM_RGB565);
+            }
             setup_pvr();
         }
         const int cap = (VBUF_SIZE - 64 * 1024) / BYTES_PER_SPLAT;
@@ -3074,7 +3121,7 @@ static void pvrtest_run(void) {
     crash_title = "PVR SELF-TEST DONE - PLEASE PHOTOGRAPH";
     crash_begin(NULL);
     pvrtest_table();
-    crash_y += 4;
+    crash_y += CRASH_GAP(4);
     crash_scale = 2;
     crash_line("BUILD " __DATE__, 0x8410);
     printf("PVRTEST done\n");
@@ -3150,6 +3197,9 @@ int main(int argc, char **argv) {
        button is pressed or TITLE_SECONDS pass. Then the first scene scans in.
        A dark slate background so the text and its shadow read clearly. */
     pvr_set_bg_color(TITLE_BG);
+#ifdef DCSPLAT_START_LOWRES                 /* emulator test: start at 320x240 */
+    set_resolution(1);
+#endif
     DIAG("jingle_play");
 #ifdef DCSPLAT_PVRTEST
     jingle_play();
