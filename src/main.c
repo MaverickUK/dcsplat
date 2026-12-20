@@ -51,6 +51,18 @@ static void diag_add(const char *msg) {
 #define DIAG(...) do { } while(0)
 #endif
 
+/* How 32-byte blocks reach the Tile Accelerator: normally the direct-render
+   store-queue path; with DCSPLAT_PRIM_EMIT (a hardware test) through
+   pvr_prim(), the standard path the plasma example uses. */
+#ifdef DCSPLAT_PRIM_EMIT
+static uint32_t prim_block[8] __attribute__((aligned(32)));
+#define DR_TARGET() ((void *)prim_block)
+#define DR_COMMIT(p) ((void)(p), pvr_prim(prim_block, 32))
+#else
+#define DR_TARGET() pvr_dr_target()
+#define DR_COMMIT(p) pvr_dr_commit(p)
+#endif
+
 #define SCREEN_W 640.0f
 #define SCREEN_H 480.0f
 #define MAX_SPLATS 16000
@@ -840,7 +852,7 @@ static void apply_fog(void) {
 
 static inline void emit_oc(float x, float y, float z, float u, float v,
                            uint32_t col, uint32_t ocol, uint32_t flags) {
-    pvr_vertex_t *vt = pvr_dr_target();
+    pvr_vertex_t *vt = DR_TARGET();
     vt->flags = flags;
     vt->x = x;
     vt->y = y;
@@ -849,7 +861,7 @@ static inline void emit_oc(float x, float y, float z, float u, float v,
     vt->v = v;
     vt->argb = col;
     vt->oargb = ocol;
-    pvr_dr_commit(vt);
+    DR_COMMIT(vt);
 }
 
 static inline void emit(float x, float y, float z, float u, float v,
@@ -899,20 +911,20 @@ static void camera_setup(void) {
    while the view matrix is still loaded. */
 static void emit_round_sprite(const uint32_t *hs, float sx, float sy, float iz,
                               float r, uint32_t col) {
-    uint32_t *h = (uint32_t *)pvr_dr_target();
+    uint32_t *h = (uint32_t *)DR_TARGET();
     h[0] = hs[0]; h[1] = hs[1]; h[2] = hs[2]; h[3] = hs[3];
     h[4] = col; h[5] = 0; h[6] = 0; h[7] = 0;
-    pvr_dr_commit(h);
-    union { float f; uint32_t u; } *q = pvr_dr_target();
+    DR_COMMIT(h);
+    union { float f; uint32_t u; } *q = DR_TARGET();
     q[0].u = PVR_CMD_VERTEX_EOL;
     q[1].f = sx - r; q[2].f = sy - r; q[3].f = iz;
     q[4].f = sx + r; q[5].f = sy - r; q[6].f = iz;
     q[7].f = sx + r;
-    pvr_dr_commit(q);
-    q = pvr_dr_target();
+    DR_COMMIT(q);
+    q = DR_TARGET();
     q[0].f = sy + r; q[1].f = iz; q[2].f = sx - r; q[3].f = sy + r;
     q[4].u = 0; q[5].u = 0x00000000; q[6].u = 0x3f800000; q[7].u = 0x3f803f80;
-    pvr_dr_commit(q);
+    DR_COMMIT(q);
 }
 
 static void draw_light_marker(void) {
@@ -1061,26 +1073,26 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
 
         /* One sprite per splat: a 32-byte header carrying the splat's colour,
            then the 64-byte parallelogram (A, B, C; D is implied). */
-        uint32_t *h = (uint32_t *)pvr_dr_target();
+        uint32_t *h = (uint32_t *)DR_TARGET();
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
         h[4] = col; h[5] = spec; h[6] = 0; h[7] = 0;
-        pvr_dr_commit(h);
+        DR_COMMIT(h);
 
-        union { float f; uint32_t u; } *q = pvr_dr_target();
+        union { float f; uint32_t u; } *q = DR_TARGET();
         q[0].u = PVR_CMD_VERTEX_EOL;
         q[1].f = sx - ax - bx; q[2].f = sy - ay - by; q[3].f = iz;   /* A: uv (0,0) */
         q[4].f = sx + ax - bx; q[5].f = sy + ay - by; q[6].f = iz;   /* B: uv (1,0) */
         q[7].f = sx + ax + bx;                                       /* C: uv (1,1) */
-        pvr_dr_commit(q);
+        DR_COMMIT(q);
 
-        q = pvr_dr_target();
+        q = DR_TARGET();
         q[0].f = sy + ay + by; q[1].f = iz;
         q[2].f = sx - ax + bx; q[3].f = sy - ay + by;                /* D: uv (0,1) */
         q[4].u = 0;
         q[5].u = auv;                                                /* A uv (0,0) at 2.5 sigma */
         q[6].u = buv;                                                /* B uv (1,0) */
         q[7].u = cuv;                                                /* C uv (1,1) */
-        pvr_dr_commit(q);
+        DR_COMMIT(q);
         drawn++;
     }
 
@@ -1582,21 +1594,21 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
 
     for(int o = 0; o < n; o++) {
         const sorted_splat_t *r = &sort_recs[sort_order[o]];
-        uint32_t *h = (uint32_t *)pvr_dr_target();
+        uint32_t *h = (uint32_t *)DR_TARGET();
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
         h[4] = r->col; h[5] = r->spec; h[6] = 0; h[7] = 0;
-        pvr_dr_commit(h);
-        union { float f; uint32_t u; } *q = pvr_dr_target();
+        DR_COMMIT(h);
+        union { float f; uint32_t u; } *q = DR_TARGET();
         q[0].u = PVR_CMD_VERTEX_EOL;
         q[1].f = r->sx - r->ax - r->bx; q[2].f = r->sy - r->ay - r->by; q[3].f = r->iz;
         q[4].f = r->sx + r->ax - r->bx; q[5].f = r->sy + r->ay - r->by; q[6].f = r->iz;
         q[7].f = r->sx + r->ax + r->bx;
-        pvr_dr_commit(q);
-        q = pvr_dr_target();
+        DR_COMMIT(q);
+        q = DR_TARGET();
         q[0].f = r->sy + r->ay + r->by; q[1].f = r->iz;
         q[2].f = r->sx - r->ax + r->bx; q[3].f = r->sy - r->ay + r->by;
         q[4].u = 0; q[5].u = spr_auv; q[6].u = spr_buv; q[7].u = spr_cuv;
-        pvr_dr_commit(q);
+        DR_COMMIT(q);
     }
 }
 
@@ -1681,21 +1693,21 @@ static void render_splats(void) {
 static void emit_sprite(const pvr_sprite_hdr_t *hdr, float cx, float cy, float z,
                         float ax, float ay, float bx, float by, uint32_t col) {
     const uint32_t *hs = (const uint32_t *)hdr;
-    uint32_t *h = (uint32_t *)pvr_dr_target();
+    uint32_t *h = (uint32_t *)DR_TARGET();
     h[0] = hs[0]; h[1] = hs[1]; h[2] = hs[2]; h[3] = hs[3];
     h[4] = col; h[5] = 0; h[6] = 0; h[7] = 0;
-    pvr_dr_commit(h);
-    union { float f; uint32_t u; } *q = pvr_dr_target();
+    DR_COMMIT(h);
+    union { float f; uint32_t u; } *q = DR_TARGET();
     q[0].u = PVR_CMD_VERTEX_EOL;
     q[1].f = cx - ax - bx; q[2].f = cy - ay - by; q[3].f = z;
     q[4].f = cx + ax - bx; q[5].f = cy + ay - by; q[6].f = z;
     q[7].f = cx + ax + bx;
-    pvr_dr_commit(q);
-    q = pvr_dr_target();
+    DR_COMMIT(q);
+    q = DR_TARGET();
     q[0].f = cy + ay + by; q[1].f = z;
     q[2].f = cx - ax + bx; q[3].f = cy - ay + by;
     q[4].u = 0; q[5].u = 0x00000000; q[6].u = 0x3f800000; q[7].u = 0x3f803f80;
-    pvr_dr_commit(q);
+    DR_COMMIT(q);
 }
 
 /* The mark, in a `size`-pixel box centred on (cx, cy). The ellipses' depths
@@ -1771,8 +1783,10 @@ static void render_title(float t) {
     if(PT_LIST_ON) pvr_list_begin(PVR_LIST_PT_POLY);
     if(PT_LIST_ON) pvr_list_finish();
     pvr_list_begin(PVR_LIST_TR_POLY);
+#ifndef DCSPLAT_NO_TITLE_TR                 /* hardware test: no sprites on the title */
     draw_logo_mark(SCREEN_W * 0.5f, 140.0f, 190.0f, t, fade);
     draw_wordmark(SCREEN_W * 0.5f, 268.0f, 380.0f, fade);
+#endif
     pvr_list_finish();
 }
 
@@ -2526,6 +2540,9 @@ int main(int argc, char **argv) {
     jingle_play();
     DIAG("title loop");
     for(;;) {
+#ifdef DCSPLAT_SKIP_TITLE
+        break;                              /* hardware test: straight to the demo */
+#endif
         float t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f;
         maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
         cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
