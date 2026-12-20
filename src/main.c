@@ -71,6 +71,32 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 #define SIGMA_K 2.5f                      /* quad half-size, in standard deviations */
 #define TEX_SIZE 64
 
+#ifdef DCSPLAT_PVRTEST
+/* Hardware self-test: the PVR is set up once per configuration in turn. */
+typedef struct { const char *name; int op, tr, pt, vbuf, ovf; } pvrtest_cfg_t;
+static const pvrtest_cfg_t pvrtest_cfgs[] = {
+    { "OURS",    PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 20 },
+    { "NO PT",   PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_0,  MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 20 },
+    { "OVF 0",   PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 0 },
+    { "TR16 PT0",PVR_BINSIZE_16, PVR_BINSIZE_16, PVR_BINSIZE_0,  MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024, 4 },
+    { "KOS DEF", PVR_BINSIZE_16, PVR_BINSIZE_16, PVR_BINSIZE_0,  512 * 1024, 0 },
+};
+#define PVRTEST_CFGS (int)(sizeof(pvrtest_cfgs) / sizeof(pvrtest_cfgs[0]))
+static int pvrtest_ci;
+#define OP_BINS (pvrtest_cfgs[pvrtest_ci].op)
+#define TR_BINS (pvrtest_cfgs[pvrtest_ci].tr)
+#define PT_BINS (pvrtest_cfgs[pvrtest_ci].pt)
+#define PT_LIST_ON (pvrtest_cfgs[pvrtest_ci].pt != PVR_BINSIZE_0)
+#define VBUF_SIZE (pvrtest_cfgs[pvrtest_ci].vbuf)
+#define OVF_COUNT (pvrtest_cfgs[pvrtest_ci].ovf)
+#define DRAW_CAP MAX_SPLATS
+#else
+#define OP_BINS PVR_BINSIZE_16
+#if defined(DCSPLAT_LOWVRAM) || defined(DCSPLAT_PVR_DEFAULTS)
+#define OVF_COUNT 4
+#else
+#define OVF_COUNT 20                      /* hot tiles hold thousands of splats */
+#endif
 #if defined(DCSPLAT_PVR_DEFAULTS) || defined(DCSPLAT_TR16)
 #define TR_BINS PVR_BINSIZE_16
 #else
@@ -93,6 +119,7 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 #define VBUF_SIZE (MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024)
 #define DRAW_CAP MAX_SPLATS
 #endif
+#endif /* DCSPLAT_PVRTEST */
 /* Background colours chosen to be exact in the 16-bit (RGB565) framebuffer:
    otherwise plain background and pixels blended through a transparent sprite
    round to different levels, and a sprite's outline shows. */
@@ -219,9 +246,26 @@ static const char *asset_path(const char *name) {
 /* Every frame goes through here: the watchdog (see crash_install) counts
    them to tell a hang from a slow moment. */
 static volatile uint32_t heartbeat;
+static uint32_t wait_timeouts;            /* the PVR didn't take a new frame within 100 ms */
 static inline void frame_wait(void) {
     heartbeat++;
-    pvr_wait_ready();
+    if(pvr_wait_ready() < 0)
+        wait_timeouts++;
+}
+
+/* The PVR's error interrupts, counted (then passed on to KOS as before):
+   ISP out of memory, strip halt, parameter out of memory, OPB out of
+   memory, TA input error, TA input overflow. */
+void pvr_int_handler(uint32_t code, void *data);   /* KOS's own */
+static volatile uint32_t pvr_errs[6];
+static void pvr_err_hook(uint32_t code, void *data) {
+    if(code >= ASIC_EVT_PVR_ISP_OUTOFMEM && code <= ASIC_EVT_PVR_TA_INPUT_OVERFLOW)
+        pvr_errs[code - ASIC_EVT_PVR_ISP_OUTOFMEM]++;
+    pvr_int_handler(code, data);
+}
+static void pvr_count_errors(void) {
+    for(uint16_t c = ASIC_EVT_PVR_ISP_OUTOFMEM; c <= ASIC_EVT_PVR_TA_INPUT_OVERFLOW; c++)
+        asic_evt_set_handler(c, pvr_err_hook, NULL);
 }
 
 static const uint8_t *load_asset(const char *name, size_t *size) {
@@ -763,16 +807,13 @@ static void setup_pvr(void) {
        DCSPLAT_TR16          16-word translucent bins instead of 32 */
     pvr_init_params_t params = {
         /* opaque, opaque mod, translucent, translucent mod, punch-through */
-        .opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, TR_BINS, PVR_BINSIZE_0, PT_BINS },
+        .opb_sizes = { OP_BINS, PVR_BINSIZE_0, TR_BINS, PVR_BINSIZE_0, PT_BINS },
         .vertex_buf_size = VBUF_SIZE,
-#if defined(DCSPLAT_LOWVRAM) || defined(DCSPLAT_PVR_DEFAULTS)
-        .opb_overflow_count = 4,
-#else
-        .opb_overflow_count = 20,             /* hot tiles hold thousands of splats */
-#endif
+        .opb_overflow_count = OVF_COUNT,
     };
     DIAG("pvr_init");
     pvr_init(&params);
+    pvr_count_errors();
     DIAG("pvr_init done");
     PROBE(1);
     pvr_set_bg_color(SCENE_BG);
@@ -2482,11 +2523,15 @@ static const uint16_t crash_font[] = {   /* 3x5, one octal digit per row */
     055557, 055552, 055775, 055255, 055222, 071247,
     002020, 000002, 000700, 011244, 000007 };
 static uint16_t *crash_fb;
-static int crash_y;
+static int crash_y, crash_scale = 3;      /* 3: 9x15 glyphs 12 px apart; 2: 6x10, 8 apart */
+static const char *crash_title = "DCSPLAT CRASHED - PLEASE PHOTOGRAPH";
+#ifdef DCSPLAT_PVRTEST
+static void pvrtest_table(void);
+#endif
 
 static void crash_line(const char *str, uint16_t col) {
-    const int s = 3;                      /* 9x15 pixel glyphs, 12 px apart */
-    int x = 24;
+    const int s = crash_scale;
+    int x = s == 3 ? 24 : 8;
     for(; *str && x < 640 - 12; str++, x += 4 * s) {
         char c = *str;
         if(c >= 'a' && c <= 'z')
@@ -2502,7 +2547,20 @@ static void crash_line(const char *str, uint16_t col) {
                         for(int xx = 0; xx < s; xx++)
                             crash_fb[(crash_y + r * s + yy) * 640 + x + b * s + xx] = col;
     }
-    crash_y += 24;
+    crash_y += s == 3 ? 24 : 14;
+}
+
+/* v in decimal, right-aligned in w characters */
+static char * __attribute__((unused)) crash_num(char *d, uint32_t v, int w) {
+    char tmp[12];
+    int n = 0;
+    do { tmp[n++] = '0' + v % 10; v /= 10; } while(v && n < 10);
+    while(w-- > n)
+        *d++ = ' ';
+    while(n)
+        *d++ = tmp[--n];
+    *d = 0;
+    return d;
 }
 
 static char *crash_hex(char *d, uint32_t v) {
@@ -2525,14 +2583,19 @@ static void crash_begin(const char *what) {
     crash_fb = (uint16_t *)(0xa5000000 | (PVR_GET(PVR_FB_ADDR) & 0x7fffff));
     for(int i = 0; i < 640 * 480; i++)
         crash_fb[i] = 0x3000;             /* dark red */
-    crash_y = 40;
-    crash_line("DCSPLAT CRASHED - PLEASE PHOTOGRAPH", 0xffe0);
+    crash_y = what ? 40 : 16;
+    crash_line(crash_title, 0xffe0);
     crash_y += 8;
-    crash_line(what, 0xfbe0);
-    crash_y += 8;
+    if(what) {
+        crash_line(what, 0xfbe0);
+        crash_y += 8;
+    }
 }
 
 static void crash_halt(void) {
+#ifdef DCSPLAT_PVRTEST
+    pvrtest_table();
+#endif
     crash_y += 8;
     crash_line("BUILD " __DATE__, 0x8410);
     for(;;) { }
@@ -2742,6 +2805,141 @@ static int shots_update(float dt) {
 
 /* ------------------------------------------------------------------------ */
 
+#ifdef DCSPLAT_PVRTEST
+/* ------------------------------------------------------------------------ */
+/* PVR self-test (-DDCSPLAT_PVRTEST): for each PVR configuration, draw the   */
+/* title and then the scene at rising splat counts for a few seconds each,  */
+/* counting frames sent, frames the PVR finished, 100 ms stalls and the     */
+/* PVR's error interrupts. Then the table goes on screen to photograph.    */
+/* ------------------------------------------------------------------------ */
+typedef struct { const char *name; float secs; int splats; } pvrtest_stage_t;
+static const pvrtest_stage_t pvrtest_stages[] = {
+    { "TITLE", 3.0f, -1 }, { "0", 2.0f, 0 }, { "1000", 2.5f, 1000 },
+    { "4000", 2.5f, 4000 }, { "ALL", 3.0f, -2 },
+};
+#define PVRTEST_STAGES (int)(sizeof(pvrtest_stages) / sizeof(pvrtest_stages[0]))
+typedef struct { uint32_t frames, renders, timeouts, errs[6], vtx, ovf, rnd_ms; int done; } pvrtest_res_t;
+static pvrtest_res_t pvrtest_res[PVRTEST_CFGS][PVRTEST_STAGES];
+
+static void pvrtest_row(char *d, int c, int si) {
+    const pvrtest_res_t *r = &pvrtest_res[c][si];
+    const char *a = pvrtest_cfgs[c].name, *b = pvrtest_stages[si].name;
+    int i = 0;
+    for(; a[i] && i < 8; i++) *d++ = a[i];
+    for(; i < 9; i++) *d++ = ' ';
+    for(i = 0; b[i]; i++) *d++ = b[i];
+    for(; i < 5; i++) *d++ = ' ';
+    d = crash_num(d, r->frames, 5);
+    d = crash_num(d, r->renders, 6);
+    d = crash_num(d, r->timeouts, 6);
+    for(int e = 0; e < 6; e++)
+        d = crash_num(d, r->errs[e], 4);
+    d = crash_num(d, r->vtx / 1024, 6);
+    d = crash_num(d, r->ovf / 1024, 5);
+    d = crash_num(d, r->rnd_ms, 6);
+}
+
+static void pvrtest_table(void) {
+    char line[100];
+    crash_scale = 2;
+    crash_line("CONFIG   STAGE SENT DRAWN STALL ISP STR PRM OPB TAI TAO  VTXK OVFK RNDMS", 0xffe0);
+    for(int c = 0; c < PVRTEST_CFGS; c++)
+        for(int si = 0; si < PVRTEST_STAGES; si++)
+            if(pvrtest_res[c][si].done) {
+                pvrtest_row(line, c, si);
+                crash_line(line, si == 0 ? 0xffff : 0xc618);
+            }
+    crash_scale = 3;
+}
+
+static void pvrtest_run(void) {
+    pvr_stats_t stats;
+    uint64_t start = timer_ms_gettime64();
+    trans_state = TRANS_NONE;              /* no scan-line transition in the way */
+    for(int c = 0; c < PVRTEST_CFGS; c++) {
+        if(c > 0) {
+            pvr_shutdown();
+            pvrtest_ci = c;
+            setup_pvr();
+        }
+        const int cap = (VBUF_SIZE - 64 * 1024) / BYTES_PER_SPLAT;
+        for(int si = 0; si < PVRTEST_STAGES; si++) {
+            const pvrtest_stage_t *st = &pvrtest_stages[si];
+            pvrtest_res_t *r = &pvrtest_res[c][si];
+            int n = st->splats == -2 ? splat_total : st->splats;
+            if(n > splat_total) n = splat_total;
+            if(n > cap) n = cap;
+            if(n < 0) n = 0;
+            draw_count = n;
+            if(st->splats == -1)
+                pvr_set_bg_color(TITLE_BG);
+            else
+                pvr_set_bg_color(SCENE_BG);
+            pvr_get_stats(&stats);
+            uint32_t f0 = stats.frame_count, w0 = wait_timeouts, e0[6];
+            for(int e = 0; e < 6; e++)
+                e0[e] = pvr_errs[e];
+            uint64_t t0 = timer_ms_gettime64(), prev = t0;
+            while(timer_ms_gettime64() - t0 < (uint64_t)(st->secs * 1000.0f)) {
+                uint64_t now_ms = timer_ms_gettime64();
+                float dt = (float)(now_ms - prev) / 1000.0f, now = (float)(now_ms - start) / 1000.0f;
+                prev = now_ms;
+                if(dt > 0.1f) dt = 0.1f;
+                if(music_playing)
+                    snd_stream_poll(music_stream);
+                pvr_get_stats(&stats);
+                if(stats.vtx_buffer_used > r->vtx) r->vtx = stats.vtx_buffer_used;
+                if(stats.opb_overflow_used > r->ovf) r->ovf = stats.opb_overflow_used;
+                uint32_t rnd = (uint32_t)(stats.rnd_last_time / 1000000);
+                if(rnd > r->rnd_ms && rnd < 10000) r->rnd_ms = rnd;   /* not the stale value after an init */
+                frame_wait();
+                pvr_scene_begin();
+                if(st->splats == -1) {
+                    render_title(1.0f + (float)(now_ms - t0) / 1000.0f);
+                }
+                else {
+                    if(director_on)
+                        director_update(dt, now);
+                    light_update(now);
+                    camera_setup();
+                    pvr_list_begin(PVR_LIST_OP_POLY);
+                    if(has_case && show_case)
+                        draw_plinth(0);
+                    render_hud(&stats);
+                    pvr_list_finish();
+                    if(PT_LIST_ON) {
+                        pvr_list_begin(PVR_LIST_PT_POLY);
+                        if(has_case && show_case)
+                            draw_plinth(1);
+                        pvr_list_finish();
+                    }
+                    render_splats();
+                }
+                pvr_scene_finish();
+                r->frames++;
+            }
+            pvr_get_stats(&stats);
+            r->renders = stats.frame_count - f0;
+            r->timeouts = wait_timeouts - w0;
+            for(int e = 0; e < 6; e++)
+                r->errs[e] = pvr_errs[e] - e0[e];
+            r->done = 1;
+            char line[100];
+            pvrtest_row(line, c, si);
+            printf("PVRTEST %s\n", line);
+        }
+    }
+    crash_title = "PVR SELF-TEST DONE - PLEASE PHOTOGRAPH";
+    crash_begin(NULL);
+    pvrtest_table();
+    crash_y += 4;
+    crash_scale = 2;
+    crash_line("BUILD " __DATE__, 0x8410);
+    printf("PVRTEST done\n");
+    for(;;) { }
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     crash_install();
@@ -2811,6 +3009,10 @@ int main(int argc, char **argv) {
        A dark slate background so the text and its shadow read clearly. */
     pvr_set_bg_color(TITLE_BG);
     DIAG("jingle_play");
+#ifdef DCSPLAT_PVRTEST
+    jingle_play();
+    pvrtest_run();
+#endif
 #ifdef DCSPLAT_CRASH_TEST          /* check the crash screen: 1 assert, 2 illegal instruction, 3 hang */
     if(DCSPLAT_CRASH_TEST == 1)
         assert_msg(0, "crash screen test");
