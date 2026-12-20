@@ -97,7 +97,8 @@ static int pvrtest_ci;
 #if defined(DCSPLAT_LOWVRAM) || defined(DCSPLAT_PVR_DEFAULTS)
 #define OVF_COUNT 4
 #else
-#define OVF_COUNT 20                      /* hot tiles hold thousands of splats */
+#define OVF_COUNT 12                      /* hot tiles hold thousands of splats; the
+                                             console used at most 5.2 of these (398 KB) */
 #endif
 #if defined(DCSPLAT_PVR_DEFAULTS) || defined(DCSPLAT_TR16)
 #define TR_BINS PVR_BINSIZE_16
@@ -118,7 +119,10 @@ static int pvrtest_ci;
 #define VBUF_SIZE (2 * 1024 * 1024)
 #define DRAW_CAP MAX_SPLATS
 #else
-#define VBUF_SIZE (MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024)
+/* Room for every splat plus the rest of the frame: the plinth, case, HUD
+   and logo took 212-244 KB on the console. Running out (PRM errors) froze
+   the display. */
+#define VBUF_SIZE (MAX_SPLATS * BYTES_PER_SPLAT + 320 * 1024)
 #define DRAW_CAP MAX_SPLATS
 #endif
 #endif /* DCSPLAT_PVRTEST */
@@ -207,6 +211,17 @@ static float light_range2;                /* attenuation: range^2 / (range^2 + d
 
 /* Settings controlled from the pad. */
 static int draw_count;
+/* Auto detail. The real PowerVR is fill-rate bound: each splat cost about
+   13 us of render time on the console (Flycast reports none of it). Splats
+   are stored most important first, so the controller draws the first
+   detail_cap of them, sized from the measured render time to hold a target
+   frame rate. D-pad up/down steps the target; the last step draws all. */
+static const int detail_fps[] = { 10, 15, 20, 30, 0 };
+#define DETAIL_LEVELS 5
+#define DETAIL_DEFAULT 1                  /* 15 fps */
+#define DETAIL_ALL 4
+static int detail_level = DETAIL_DEFAULT;
+static int detail_cap = MAX_SPLATS;
 static int director_on = 1;               /* automatic camera; manual input turns it off */
 static int show_hud = 1;
 static int size_mode;                     /* 0 = 1x, 1 = 0.5x, 2 = 0.25x */
@@ -1082,7 +1097,8 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         draw_glass(1);                               /* panes behind the object first */
 
     const splat_t *s = splats;
-    for(int i = 0; i < draw_count; i++, s++) {
+    const int limit = draw_count < detail_cap ? draw_count : detail_cap;
+    for(int i = 0; i < limit; i++, s++) {
         __builtin_prefetch(s + 2);
         __builtin_prefetch((const char *)(s + 2) + 32);
 
@@ -1958,13 +1974,48 @@ static void hud_text(float x, float y, const char *str, uint32_t col) {
     }
 }
 
+static void detail_update(const pvr_stats_t *st) {
+    const int fps = detail_fps[detail_level];
+    if(fps <= 0) {
+        detail_cap = MAX_SPLATS;
+        return;
+    }
+#ifdef DCSPLAT_FAKE_FILL                    /* emulator test: the console's measured cost */
+    float ms = 13.0f + 0.013f * (float)last_drawn;
+#else
+    static uint64_t seen;
+    if(st->rnd_last_time == seen)
+        return;                             /* no new render measured yet */
+    seen = st->rnd_last_time;
+    float ms = (float)st->rnd_last_time / 1e6f;
+#endif
+    if(ms <= 0.0f || ms > 5000.0f)
+        return;
+    float target = 900.0f / (float)fps;     /* 10% headroom */
+    int basis = last_drawn > 0 && last_drawn < detail_cap ? last_drawn : detail_cap;
+    if(ms > target) {
+        float f = target / ms;
+        if(f < 0.7f) f = 0.7f;              /* settle over a few frames */
+        detail_cap = (int)((float)basis * f);
+    }
+    else if(ms < 0.8f * target) {
+        detail_cap = basis + basis / 20 + 50;
+    }
+    if(detail_cap < 500) detail_cap = 500;
+    if(detail_cap > MAX_SPLATS) detail_cap = MAX_SPLATS;
+}
+
 static void render_hud(const pvr_stats_t *st) {
     if(show_hud) {
         char line[64];
         pvr_prim(&hud_hdr, sizeof(hud_hdr));
         snprintf(line, sizeof(line), "FPS %.1f", (double)st->frame_rate);
         hud_text(16, 16, line, 0xffffe070);
-        snprintf(line, sizeof(line), "SPLATS %d/%d", last_drawn, draw_count);
+        if(detail_fps[detail_level] > 0)
+            snprintf(line, sizeof(line), "SPLATS %d/%d  AUTO %d FPS", last_drawn, draw_count,
+                     detail_fps[detail_level]);
+        else
+            snprintf(line, sizeof(line), "SPLATS %d/%d  ALL", last_drawn, draw_count);
         hud_text(16, 34, line, 0xffffffff);
         snprintf(line, sizeof(line), "CPU %.1f MS", (double)cpu_ms);
         hud_text(16, 52, line, 0xffffffff);
@@ -2367,10 +2418,15 @@ static int handle_input(void) {
     if(pressed & CONT_DPAD_RIGHT) request_scene(+1, 1);
     if(pressed & CONT_DPAD_LEFT)  request_scene(-1, 1);
 
-    if(now & CONT_DPAD_UP)   draw_count += 100;
-    if(now & CONT_DPAD_DOWN) draw_count -= 100;
-    if(draw_count > splat_total) draw_count = splat_total;
-    if(draw_count < 100) draw_count = 100;
+    /* Up: more detail, down: faster. From least to most detail the steps
+       are 30, 20, 15 and 10 fps targets, then all splats. */
+    {
+        static const int order[DETAIL_LEVELS] = { 3, 2, 1, 0, DETAIL_ALL };
+        int k = 0;
+        while(order[k] != detail_level) k++;
+        if((pressed & CONT_DPAD_UP) && k < DETAIL_LEVELS - 1) detail_level = order[k + 1];
+        if((pressed & CONT_DPAD_DOWN) && k > 0) detail_level = order[k - 1];
+    }
 
     int jx = st->joyx, jy = st->joyy;
     if(jx > -12 && jx < 12) jx = 0;
@@ -2412,6 +2468,7 @@ static void bench_enter_scene(int idx) {
 
 static void bench_start(void) {
     bench_on = 1;
+    detail_level = DETAIL_ALL;              /* measure the whole scene */
     bench_scene = 0;
     bench_cfg = 0;
     bench_t = 0.0f;
@@ -2866,6 +2923,8 @@ static void pvrtest_run(void) {
     pvr_stats_t stats;
     uint64_t start = timer_ms_gettime64();
     trans_state = TRANS_NONE;              /* no scan-line transition in the way */
+    detail_level = DETAIL_ALL;
+    detail_cap = MAX_SPLATS;
     for(int c = 0; c < PVRTEST_CFGS; c++) {
         if(c > 0) {
             pvr_shutdown();
@@ -3011,7 +3070,7 @@ int main(int argc, char **argv) {
     PROBE(7);
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
-           "Dpad L/R=scene Dpad U/D=splat count Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
+           "Dpad L/R=scene Dpad U/D=detail Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
 
     uint64_t last_print = timer_ms_gettime64();
     uint64_t start_ms = last_print, prev_ms = last_print;
@@ -3133,6 +3192,7 @@ int main(int argc, char **argv) {
 
         pvr_stats_t stats;
         pvr_get_stats(&stats);
+        detail_update(&stats);
 
         frame_wait();
         pvr_set_presort_mode(sort_mode);
@@ -3157,6 +3217,7 @@ int main(int argc, char **argv) {
             if(bench_next_pass())
                 continue;                   /* pass 2: presort */
             bench_on = 0;
+            detail_level = DETAIL_DEFAULT;
             director_on = 1;                /* then on into the normal demo */
             director_reset();
             trans_state = TRANS_IN;

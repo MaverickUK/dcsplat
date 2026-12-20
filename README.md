@@ -35,7 +35,18 @@ The Dreamcast's PowerVR2 doesn't need that sort:
 - **Store queues stream geometry.** Splats go straight from the CPU to the chip's Tile Accelerator through the SH-4's store queues, 32 bytes at a time, without a vertex buffer in main RAM.
 - **Sprites are a native primitive.** A projected splat is a parallelogram, and the PowerVR draws one from three corners as a single sprite: 96 bytes per splat instead of 128 for a triangle strip, and one primitive instead of two.
 
-Per-pixel sorting has a cost on the chip, so the demo can also do it the PC way, as an A/B test. Hold Start and the CPU bucket-sorts the visible splats by depth (4,096 buckets over the frame's depth range), switches the PowerVR to presort mode, and submits far to near. In Flycast that costs about 7 ms of CPU per frame. Real hardware will show whether it saves more than that on the graphics chip.
+Per-pixel sorting has a cost on the chip, so the demo can also do it the PC way: the CPU bucket-sorts the visible splats by depth (4,096 buckets over the frame's depth range), switches the PowerVR to presort mode, and submits far to near. On a real console that turned out to matter a great deal. Autosort's cost grows with the square of the overlap in each tile, and the PowerVR's render time with thousands of overlapping splats was:
+
+| Splats | Autosort | CPU presort |
+|---|---|---|
+| 1,000 | 64 ms | 33 ms |
+| 4,000 | 284 ms | 66 ms |
+| 8,000 | 560 ms | 124 ms |
+| 15,500 | 1,049 ms | 216 ms |
+
+So presort is the default (hold Start to compare). Flycast reports about 7 ms for all of these: it doesn't model the PowerVR's fill rate or sorting cost at all.
+
+Even presorted, the chip is fill-rate bound at about 13 µs per splat, because every splat is a large, soft, blended quad. Splats are stored most important first, so the demo measures the real render time every frame and draws as many as fit a target frame rate: 15 fps by default, or 10, 20 or 30, or every splat, on the D-pad.
 
 The limits are just as real. Translucent sorting costs grow with how many layers overlap, CPU time per splat caps the count at 60 fps, and splats lose their view-dependent colour (spherical harmonics). That's why each scene is cut to 16,000 splats, and why the demo reports what each scene costs.
 
@@ -103,13 +114,13 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | B (hold 1 s) | Music on/off |
 | X (tap) | Glass case on/off |
 | X (hold 1 s) | Splat extent 2.5σ ↔ 2.0σ (about 35% less fill) |
-| Y (tap) | Light mode |
+| Y (tap) | Light mode (off by default: the cheapest) |
 | Y (hold 1 s) | Music encoding A ↔ B (disc only; see below) |
 | Y on the title screen | Benchmark |
 | Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
 | Start (hold 1 s) | Switch translucency sorting: PowerVR autosort ↔ CPU presort |
 | D-pad left/right | Previous/next scene |
-| D-pad up/down | Fewer/more splats |
+| D-pad up/down | Detail: target 30, 20, 15 (default) or 10 fps, or every splat |
 | Stick, L/R triggers | Orbit, zoom |
 | A+B+X+Y+Start | Quit |
 
@@ -144,7 +155,7 @@ Scenes are defined in [`tools/scenes.json`](tools/scenes.json): source file, con
 
 ### Emulator
 
-Flycast's per-triangle Vulkan renderer (`pvr.rend = 4`) is the one to use, except for CPU presort mode, which hangs it. Use the per-pixel renderer (`pvr.rend = 5`) to try presort or the benchmark. The glass, scan plane and splats are split into small enough pieces that per-triangle sorting looks essentially the same as the hardware's per-pixel sorting. The per-pixel "OIT" renderer is more faithful, but it keeps every layer of every pixel, so in heavy scenes (the Splat Garden, the rooms) it fell to half speed on an M1, and the music then crackles as the emulator falls behind real time. On macOS, Vulkan means MoltenVK, because macOS stops at OpenGL 4.1.
+Use Flycast's per-pixel renderer (`pvr.rend = 5`): the demo defaults to CPU presort, which hangs the per-triangle Vulkan renderer (`pvr.rend = 4`). The per-triangle renderer works for autosort (hold Start). The glass, scan plane and splats are split into small enough pieces that per-triangle sorting looks essentially the same as the hardware's per-pixel sorting. The per-pixel "OIT" renderer is more faithful, but it keeps every layer of every pixel, so in heavy scenes (the Splat Garden, the rooms) it fell to half speed on an M1, and the music then crackles as the emulator falls behind real time. On macOS, Vulkan means MoltenVK, because macOS stops at OpenGL 4.1.
 
 ### Screenshots: how these were taken
 
