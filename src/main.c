@@ -57,6 +57,29 @@ static void diag_add(const char *msg) {
 #define BYTES_PER_SPLAT (32 + 64)         /* sprite header + sprite */
 #define SIGMA_K 2.5f                      /* quad half-size, in standard deviations */
 #define TEX_SIZE 64
+
+#if defined(DCSPLAT_PVR_DEFAULTS) || defined(DCSPLAT_TR16)
+#define TR_BINS PVR_BINSIZE_16
+#else
+#define TR_BINS PVR_BINSIZE_32
+#endif
+#if defined(DCSPLAT_PVR_DEFAULTS) || defined(DCSPLAT_NO_PT)
+#define PT_BINS PVR_BINSIZE_0
+#define PT_LIST_ON 0
+#else
+#define PT_BINS PVR_BINSIZE_16
+#define PT_LIST_ON 1
+#endif
+#if defined(DCSPLAT_PVR_DEFAULTS)
+#define VBUF_SIZE (512 * 1024)
+#define DRAW_CAP 5000                     /* 96 bytes each must fit 512 KB */
+#elif defined(DCSPLAT_VBUF_ROUND)
+#define VBUF_SIZE (2 * 1024 * 1024)
+#define DRAW_CAP MAX_SPLATS
+#else
+#define VBUF_SIZE (MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024)
+#define DRAW_CAP MAX_SPLATS
+#endif
 /* Background colours chosen to be exact in the 16-bit (RGB565) framebuffer:
    otherwise plain background and pixels blended through a transparent sprite
    round to different levels, and a sprite's outline shows. */
@@ -279,6 +302,8 @@ static int load_scene(int idx) {
     fclose(f);
 
     scene_index = idx;
+    splat_total = n;
+    if(n > DRAW_CAP) n = DRAW_CAP;
     splat_total = n;
     draw_count = n;
     memcpy(cam_default, hdr.camera, sizeof(cam_default));
@@ -657,13 +682,18 @@ static void make_plaque(const char *title) {
 }
 
 static void setup_pvr(void) {
+    /* Hardware bisection switches (real console shows only an empty frame):
+       DCSPLAT_PVR_DEFAULTS  KOS's default setup (no punch-through, 512 KB
+                             vertex buffer, splats capped to fit)
+       DCSPLAT_VBUF_ROUND    a 2 MB vertex buffer instead of 1.6 MB
+       DCSPLAT_NO_PT         no punch-through list
+       DCSPLAT_TR16          16-word translucent bins instead of 32 */
     pvr_init_params_t params = {
         /* opaque, opaque mod, translucent, translucent mod, punch-through */
-        .opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_32,
-                       PVR_BINSIZE_0, PVR_BINSIZE_16 },
-        .vertex_buf_size = MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024,
-#ifdef DCSPLAT_LOWVRAM
-        .opb_overflow_count = 4,              /* test: leave ~1.5 MB of VRAM free */
+        .opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, TR_BINS, PVR_BINSIZE_0, PT_BINS },
+        .vertex_buf_size = VBUF_SIZE,
+#if defined(DCSPLAT_LOWVRAM) || defined(DCSPLAT_PVR_DEFAULTS)
+        .opb_overflow_count = 4,
 #else
         .opb_overflow_count = 20,             /* hot tiles hold thousands of splats */
 #endif
@@ -1738,8 +1768,8 @@ static void render_title(float t) {
             hud_text_centred(300, warn_text, 0xffff6060);
     }
     pvr_list_finish();
-    pvr_list_begin(PVR_LIST_PT_POLY);
-    pvr_list_finish();
+    if(PT_LIST_ON) pvr_list_begin(PVR_LIST_PT_POLY);
+    if(PT_LIST_ON) pvr_list_finish();
     pvr_list_begin(PVR_LIST_TR_POLY);
     draw_logo_mark(SCREEN_W * 0.5f, 140.0f, 190.0f, t, fade);
     draw_wordmark(SCREEN_W * 0.5f, 268.0f, 380.0f, fade);
@@ -2321,8 +2351,8 @@ static void bench_results(int pass) {
                  "PHOTOGRAPH, THEN PRESS A BUTTON FOR PRESORT" :
                  "TIMES IN MS. PHOTOGRAPH, THEN PRESS A BUTTON", 0xff90c0ff);
         pvr_list_finish();
-        pvr_list_begin(PVR_LIST_PT_POLY);
-        pvr_list_finish();
+        if(PT_LIST_ON) pvr_list_begin(PVR_LIST_PT_POLY);
+        if(PT_LIST_ON) pvr_list_finish();
         pvr_list_begin(PVR_LIST_TR_POLY);
         pvr_list_finish();
         pvr_scene_finish();
@@ -2343,8 +2373,8 @@ static void fatal_screen(const char *msg) {
         hud_text_centred(230, msg, 0xffff6060);
         hud_text_centred(260, title_url, 0xfff0f4f8);
         pvr_list_finish();
-        pvr_list_begin(PVR_LIST_PT_POLY);
-        pvr_list_finish();
+        if(PT_LIST_ON) pvr_list_begin(PVR_LIST_PT_POLY);
+        if(PT_LIST_ON) pvr_list_finish();
         pvr_list_begin(PVR_LIST_TR_POLY);
         pvr_list_finish();
         pvr_scene_finish();
@@ -2597,10 +2627,10 @@ int main(int argc, char **argv) {
             draw_plinth(0);                 /* bump pass */
         render_hud(&stats);
         pvr_list_finish();
-        pvr_list_begin(PVR_LIST_PT_POLY);
-        if(has_case && show_case)
+        if(PT_LIST_ON) pvr_list_begin(PVR_LIST_PT_POLY);
+        if(PT_LIST_ON && has_case && show_case)
             draw_plinth(1);                 /* marble colour pass */
-        pvr_list_finish();
+        if(PT_LIST_ON) pvr_list_finish();
         uint64_t t0 = timer_us_gettime64();
         render_splats();
         cpu_ms = (float)(timer_us_gettime64() - t0) / 1000.0f;
