@@ -73,15 +73,22 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 
 #ifdef DCSPLAT_PVRTEST
 /* Hardware self-test: the PVR is set up once per configuration in turn. */
-typedef struct { const char *name; int op, tr, pt, vbuf, ovf, sort; float sigma; } pvrtest_cfg_t;
-#define PVRTEST_VBUF (MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024)
-/* Round 1 found the PVR setup sound and autosort's render time the problem;
-   round 2 compares autosort with the CPU presort. */
+typedef struct {
+    const char *name; int op, tr, pt, vbuf, ovf, sort; float sigma;
+    int tex, filter; float clamp;
+} pvrtest_cfg_t;
+#define PVRTEST_VBUF (MAX_SPLATS * BYTES_PER_SPLAT + 320 * 1024)
+#define PVRTEST_PVR PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 12, 1
+/* Round 1: the PVR setup is sound, autosort's render time is the problem.
+   Round 2: presort is 4-5x faster; the PowerVR is fill-rate bound.
+   Round 3: ways to cut fill, each against the baseline, camera held still. */
 static const pvrtest_cfg_t pvrtest_cfgs[] = {
-    { "AUTO",     PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 0, 2.5f },
-    { "PRESORT",  PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 1, 2.5f },
-    { "PRE 2.0S", PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_16, PVRTEST_VBUF, 20, 1, 2.0f },
-    { "PRE NOPT", PVR_BINSIZE_16, PVR_BINSIZE_32, PVR_BINSIZE_0,  PVRTEST_VBUF, 20, 1, 2.5f },
+    { "BASE",     PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 1e9f },
+    { "2.0 SIG",  PVRTEST_PVR, 2.0f, 64, PVR_FILTER_BILINEAR, 1e9f },
+    { "TEX 16",   PVRTEST_PVR, 2.5f, 16, PVR_FILTER_BILINEAR, 1e9f },
+    { "POINT",    PVRTEST_PVR, 2.5f, 64, PVR_FILTER_NONE,     1e9f },
+    { "CLAMP 48", PVRTEST_PVR, 2.5f, 64, PVR_FILTER_BILINEAR, 48.0f },
+    { "ALL 4",    PVRTEST_PVR, 2.0f, 16, PVR_FILTER_NONE,     48.0f },
 };
 #define PVRTEST_CFGS (int)(sizeof(pvrtest_cfgs) / sizeof(pvrtest_cfgs[0]))
 static int pvrtest_ci;
@@ -539,26 +546,33 @@ static void transition_update(float dt) {
 /* PVR setup                                                                 */
 /* ------------------------------------------------------------------------ */
 
+/* The splat texture's size and filter, and a cap on a splat's on-screen
+   radius: fill-rate experiments in the self-test (defaults unchanged). */
+static int gauss_size = TEX_SIZE;
+static int gauss_filter = PVR_FILTER_BILINEAR;
+static float splat_clamp_r = 1e9f;
+
 static void make_gauss_texture(void) {
     static uint16_t pix[TEX_SIZE * TEX_SIZE];
+    const int TS = gauss_size;
     /* Falloff to SIGMA_K sigma at the quad edge, rescaled so the edge reaches
        0 exactly and the quad's outline never shows. */
     const float g = -0.5f * SIGMA_K * SIGMA_K;
     const float edge = expf(g);
 
-    for(int y = 0; y < TEX_SIZE; y++) {
-        for(int x = 0; x < TEX_SIZE; x++) {
-            float u = ((x + 0.5f) / TEX_SIZE) * 2.0f - 1.0f;
-            float v = ((y + 0.5f) / TEX_SIZE) * 2.0f - 1.0f;
+    for(int y = 0; y < TS; y++) {
+        for(int x = 0; x < TS; x++) {
+            float u = ((x + 0.5f) / TS) * 2.0f - 1.0f;
+            float v = ((y + 0.5f) / TS) * 2.0f - 1.0f;
             float a = (expf(g * (u * u + v * v)) - edge) / (1.0f - edge);
             if(a < 0.0f) a = 0.0f;
             int a4 = (int)(a * 15.0f + 0.5f);
-            pix[y * TEX_SIZE + x] = (uint16_t)((a4 << 12) | 0x0fff);
+            pix[y * TS + x] = (uint16_t)((a4 << 12) | 0x0fff);
         }
     }
 
-    gauss_tex = pvr_mem_malloc(TEX_SIZE * TEX_SIZE * 2);
-    pvr_txr_load_ex(pix, gauss_tex, TEX_SIZE, TEX_SIZE, PVR_TXRLOAD_16BPP);
+    gauss_tex = pvr_mem_malloc(TS * TS * 2);
+    pvr_txr_load_ex(pix, gauss_tex, TS, TS, PVR_TXRLOAD_16BPP);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -851,7 +865,7 @@ static void setup_pvr(void) {
     pvr_sprite_cxt_t scxt;
     pvr_sprite_cxt_txr(&scxt, PVR_LIST_TR_POLY,
                        PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED,
-                       TEX_SIZE, TEX_SIZE, gauss_tex, PVR_FILTER_BILINEAR);
+                       gauss_size, gauss_size, gauss_tex, gauss_filter);
     scxt.txr.env = PVR_TXRENV_MODULATEALPHA;   /* texture alpha x splat colour */
     scxt.txr.uv_clamp = PVR_UVCLAMP_UV;
     scxt.gen.culling = PVR_CULLING_NONE;
@@ -1151,6 +1165,10 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         if(r1 > max_r)
             continue;
         float r2 = k * l2 * frsqrt(l2);
+        if(r1 > splat_clamp_r) {                     /* shrink the biggest (self-test) */
+            r2 *= splat_clamp_r / r1;
+            r1 = splat_clamp_r;
+        }
 
         float vx = B, vy = l1 - A;
         float len2 = vx * vx + vy * vy;
@@ -2914,10 +2932,11 @@ static int shots_update(float dt) {
 /* counting frames sent, frames the PVR finished, 100 ms stalls and the     */
 /* PVR's error interrupts. Then the table goes on screen to photograph.    */
 /* ------------------------------------------------------------------------ */
-typedef struct { const char *name; float secs; int splats; } pvrtest_stage_t;
+typedef struct { const char *name; float secs; int splats, scene; } pvrtest_stage_t;
+/* plush (scene 1) and the splat garden (scene 2), from their default cameras */
 static const pvrtest_stage_t pvrtest_stages[] = {
-    { "TITLE", 3.0f, -1 }, { "1000", 2.5f, 1000 }, { "4000", 2.5f, 4000 },
-    { "8000", 3.0f, 8000 }, { "ALL", 4.0f, -2 },
+    { "PL4K", 3.0f, 4000, 0 }, { "PLALL", 3.5f, -2, 0 },
+    { "GD4K", 3.0f, 4000, 1 }, { "GDALL", 3.5f, -2, 1 },
 };
 #define PVRTEST_STAGES (int)(sizeof(pvrtest_stages) / sizeof(pvrtest_stages[0]))
 typedef struct { uint32_t frames, renders, timeouts, errs[6], vtx, ovf, rnd_ms; int done; } pvrtest_res_t;
@@ -2944,7 +2963,7 @@ static void pvrtest_row(char *d, int c, int si) {
 static void pvrtest_table(void) {
     char line[100];
     crash_scale = 2;
-    crash_line("CONFIG   STAGE SENT DRAWN STALL ISP STR PRM OPB TAI TAO  VTXK OVFK RNDMS", 0xffe0);
+    crash_line("CONFIG   STAGE SENT DRAWN STALL ISP STR PRM OPB TAI TAO  VTXK OVFK AVGMS", 0xffe0);
     for(int c = 0; c < PVRTEST_CFGS; c++)
         for(int si = 0; si < PVRTEST_STAGES; si++)
             if(pvrtest_res[c][si].done) {
@@ -2961,6 +2980,9 @@ static void pvrtest_run(void) {
     detail_level = DETAIL_ALL;
     detail_cap = MAX_SPLATS;
     for(int c = 0; c < PVRTEST_CFGS; c++) {
+        gauss_size = pvrtest_cfgs[c].tex;
+        gauss_filter = pvrtest_cfgs[c].filter;
+        splat_clamp_r = pvrtest_cfgs[c].clamp;
         if(c > 0) {
             pvr_shutdown();
             pvrtest_ci = c;
@@ -2972,6 +2994,13 @@ static void pvrtest_run(void) {
         for(int si = 0; si < PVRTEST_STAGES; si++) {
             const pvrtest_stage_t *st = &pvrtest_stages[si];
             pvrtest_res_t *r = &pvrtest_res[c][si];
+            if(st->splats >= 0 || st->splats == -2) {
+                if(scene_index != st->scene && st->scene < scene_count)
+                    load_scene(st->scene);
+                cam_az = cam_default[0]; cam_el = cam_default[1];   /* the same view every time */
+                cam_dist = cam_default[2]; cam_ty = cam_default[3];
+                director_on = 0;
+            }
             int n = st->splats == -2 ? splat_total : st->splats;
             if(n > splat_total) n = splat_total;
             if(n > cap) n = cap;
@@ -2985,7 +3014,8 @@ static void pvrtest_run(void) {
             uint32_t f0 = stats.frame_count, w0 = wait_timeouts, e0[6];
             for(int e = 0; e < 6; e++)
                 e0[e] = pvr_errs[e];
-            uint64_t t0 = timer_ms_gettime64(), prev = t0;
+            uint64_t t0 = timer_ms_gettime64(), prev = t0, rnd_sum = 0, rnd_seen = stats.rnd_last_time;
+            uint32_t rnd_n = 0;
             while(timer_ms_gettime64() - t0 < (uint64_t)(st->secs * 1000.0f)) {
                 uint64_t now_ms = timer_ms_gettime64();
                 float dt = (float)(now_ms - prev) / 1000.0f, now = (float)(now_ms - start) / 1000.0f;
@@ -2996,8 +3026,12 @@ static void pvrtest_run(void) {
                 pvr_get_stats(&stats);
                 if(stats.vtx_buffer_used > r->vtx) r->vtx = stats.vtx_buffer_used;
                 if(stats.opb_overflow_used > r->ovf) r->ovf = stats.opb_overflow_used;
-                uint32_t rnd = (uint32_t)(stats.rnd_last_time / 1000000);
-                if(rnd > r->rnd_ms && rnd < 10000) r->rnd_ms = rnd;   /* not the stale value after an init */
+                /* average render time over the stage's frames (each new one once) */
+                if(stats.rnd_last_time != rnd_seen && r->frames > 0 && stats.rnd_last_time < 10000000000ull) {
+                    rnd_sum += stats.rnd_last_time;
+                    rnd_n++;
+                }
+                rnd_seen = stats.rnd_last_time;
                 frame_wait();
                 pvr_set_presort_mode(sort_mode);
                 pvr_scene_begin();
@@ -3027,6 +3061,7 @@ static void pvrtest_run(void) {
             }
             pvr_get_stats(&stats);
             r->renders = stats.frame_count - f0;
+            r->rnd_ms = rnd_n ? (uint32_t)(rnd_sum / rnd_n / 1000000) : 0;
             r->timeouts = wait_timeouts - w0;
             for(int e = 0; e < 6; e++)
                 r->errs[e] = pvr_errs[e] - e0[e];
