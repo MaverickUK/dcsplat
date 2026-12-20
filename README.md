@@ -48,6 +48,19 @@ So presort is the default (hold Start to compare). Flycast reports about 7 ms fo
 
 Even presorted, the chip is fill-rate bound at about 13 µs per splat, because every splat is a large, soft, blended quad. Splats are stored most important first, so the demo measures the real render time every frame and draws as many as fit a target frame rate: 15 fps by default, or 10, 20 or 30, or every splat, on the D-pad.
 
+A self-test build then measured what makes a splat cheaper to draw (PowerVR render time in ms, at a fixed camera, on a PAL console):
+
+| Change | 4,000 splats | All, Plush on a Sled | All, Splat Garden |
+|---|---|---|---|
+| Original (64×64 texture, 2.5σ, 640×480) | 76 | 154 | 210 |
+| 2.0σ quad instead of 2.5σ | 57 | 117 | 148 |
+| 16×16 texture instead of 64×64 | 34 | 59 | 113 |
+| Point sampling instead of bilinear | 62 | 124 | 174 |
+| 320×240 | 28 | 64 | 84 |
+| All of the above, and a size cap | 10 | 21 | 25 |
+
+The texture was the surprise: a 64×64 texture doesn't fit the PowerVR's texture cache, and the 16×16 one looks the same once it's stretched over a soft splat. The demo now defaults to the 16×16 texture and 2.0σ quads (the texture is rebuilt for each extent, so it still fades to nothing at the quad's edge). Point sampling shows the texels, so it stays off. 320×240 is a held A away.
+
 The limits are just as real. Translucent sorting costs grow with how many layers overlap, CPU time per splat caps the count at 60 fps, and splats lose their view-dependent colour (spherical harmonics). That's why each scene is cut to 16,000 splats, and why the demo reports what each scene costs.
 
 ## How it works
@@ -67,7 +80,7 @@ For each splat:
 1. Transform the centre to camera space with one `ftrv`, and skip it if it's behind the camera or off screen.
 2. Rotate M's three columns into camera space (three more `ftrv`), apply the perspective Jacobian, and sum the result into the 2D screen covariance (EWA splatting), plus a small low-pass term.
 3. Take the 2×2 eigen-decomposition in closed form to get the ellipse's axes. Square roots are `x · fsrra(x)`.
-4. Emit one sprite: a parallelogram 2.5σ in each direction, textured with a Gaussian falloff and tinted with the splat's colour and opacity, and send it to the Tile Accelerator through the store queues.
+4. Emit one sprite: a parallelogram 2.0σ in each direction, textured with a Gaussian falloff and tinted with the splat's colour and opacity, and send it to the Tile Accelerator through the store queues.
 
 The PowerVR does the rest, including all the sorting.
 
@@ -114,7 +127,7 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 | B (tap) | On-screen stats on/off |
 | B (hold 1 s) | Music on/off |
 | X (tap) | Glass case on/off |
-| X (hold 1 s) | Splat extent 2.5σ ↔ 2.0σ (about 35% less fill) |
+| X (hold 1 s) | Splat extent 2.0σ ↔ 2.5σ (2.5σ keeps more of each splat's tail, for about 35% more fill) |
 | Y (tap) | Light mode |
 | Y (hold 1 s) | Music encoding A ↔ B (disc only; see below) |
 | Y on the title screen | Benchmark |

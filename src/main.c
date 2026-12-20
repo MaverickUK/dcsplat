@@ -69,12 +69,16 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
    focal); 2D (HUD, title, logo) is laid out in 640x480 and scaled. */
 static float res_scale = 1.0f;
 static int lowres;
+/* HUD glyph pixel size, in the 640x480 layout: 3, or at 320x240 2 (one whole
+   screen pixel; 1.5 would make uneven letters). */
+#define HUD_P (lowres ? 2.0f : 3.0f)
 #define SCREEN_W (640.0f * res_scale)
 #define SCREEN_H (480.0f * res_scale)
 #define VIRT_W 640.0f
 #define MAX_SPLATS 16000
 #define BYTES_PER_SPLAT (32 + 64)         /* sprite header + sprite */
-#define SIGMA_K 2.5f                      /* quad half-size, in standard deviations */
+#define SIGMA_K 2.0f                      /* quad half-size, in standard deviations: 2.0
+                                             drew the console's frames ~25% faster than 2.5 */
 #define TEX_SIZE 64
 
 #ifdef DCSPLAT_PVRTEST
@@ -197,12 +201,15 @@ static int lit_phase, lit_valid;
    smaller quad samples its middle 80%. Hold X to switch. */
 static float sigma_k = SIGMA_K;
 static uint32_t spr_auv = 0x00000000, spr_buv = 0x3f800000, spr_cuv = 0x3f803f80;
+static void gauss_upload(void);
+/* The splat texture always spans the whole quad and falls to zero at its
+   edge, so it is remade for each extent (no faint square outline). */
 static void set_extent(float k) {
     sigma_k = k;
-    float c = 0.5f * k / SIGMA_K, lo = 0.5f - c, hi = 0.5f + c;
-    spr_auv = PVR_PACK_16BIT_UV(lo, lo);
-    spr_buv = PVR_PACK_16BIT_UV(hi, lo);
-    spr_cuv = PVR_PACK_16BIT_UV(hi, hi);
+    spr_auv = PVR_PACK_16BIT_UV(0.0f, 0.0f);
+    spr_buv = PVR_PACK_16BIT_UV(1.0f, 0.0f);
+    spr_cuv = PVR_PACK_16BIT_UV(1.0f, 1.0f);
+    gauss_upload();
 }
 
 /* Translucency ordering: 0 = PowerVR autosort (per pixel, in hardware),
@@ -556,16 +563,21 @@ static void transition_update(float dt) {
 
 /* The splat texture's size and filter, and a cap on a splat's on-screen
    radius: fill-rate experiments in the self-test (defaults unchanged). */
-static int gauss_size = TEX_SIZE;
+/* 16x16: the 64x64 texture overflowed the PowerVR's texture cache, and the
+   console drew the same frames 2.5x faster with 16x16 (TEX_SIZE is the
+   largest the self-test may ask for). */
+static int gauss_size = 16;
 static int gauss_filter = PVR_FILTER_BILINEAR;
 static float splat_clamp_r = 1e9f;
 
-static void make_gauss_texture(void) {
+static void gauss_upload(void) {
     static uint16_t pix[TEX_SIZE * TEX_SIZE];
     const int TS = gauss_size;
-    /* Falloff to SIGMA_K sigma at the quad edge, rescaled so the edge reaches
+    if(!gauss_tex)
+        return;
+    /* Falloff to sigma_k sigma at the quad edge, rescaled so the edge reaches
        0 exactly and the quad's outline never shows. */
-    const float g = -0.5f * SIGMA_K * SIGMA_K;
+    const float g = -0.5f * sigma_k * sigma_k;
     const float edge = expf(g);
 
     for(int y = 0; y < TS; y++) {
@@ -579,8 +591,12 @@ static void make_gauss_texture(void) {
         }
     }
 
-    gauss_tex = pvr_mem_malloc(TS * TS * 2);
     pvr_txr_load_ex(pix, gauss_tex, TS, TS, PVR_TXRLOAD_16BPP);
+}
+
+static void make_gauss_texture(void) {
+    gauss_tex = pvr_mem_malloc(gauss_size * gauss_size * 2);
+    gauss_upload();
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1919,7 +1935,7 @@ static void draw_watermark(float t) {
 static void hud_text(float x, float y, const char *str, uint32_t col);
 
 static void hud_text_centred(float y, const char *str, uint32_t col) {
-    hud_text(VIRT_W * 0.5f - (strlen(str) * 12.0f - 3.0f) * 0.5f, y, str, col);
+    hud_text(VIRT_W * 0.5f - (strlen(str) * 4.0f * HUD_P - HUD_P) * 0.5f, y, str, col);
 }
 
 #ifdef DCSPLAT_DIAG
@@ -2006,13 +2022,18 @@ static void hud_quad(float x, float y, float w, float h, uint32_t col) {
 }
 
 static void hud_text(float x, float y, const char *str, uint32_t col) {
-    const float p = 3.0f;                      /* pixel size */
+    const float p = HUD_P;
+    if(lowres) {                               /* start on a whole screen pixel */
+        x = 2.0f * floorf(x * 0.5f);
+        y = 2.0f * floorf(y * 0.5f);
+    }
+    const float sh = lowres ? 2.0f : 1.0f;     /* shadow offset: one screen pixel */
     for(; *str; str++, x += 4 * p) {
         uint16_t b = glyph_bits(*str);
         for(int i = 0; i < 15; i++) {
             if(b & (1 << (14 - i))) {
                 float qx = x + (i % 3) * p, qy = y + (i / 3) * p;
-                hud_quad(qx + 1, qy + 1, p, p, 0xff000000);
+                hud_quad(qx + sh, qy + sh, p, p, 0xff000000);
                 hud_quad(qx, qy, p, p, col);
             }
         }
@@ -2470,7 +2491,7 @@ static int handle_input(void) {
         uint64_t t = timer_ms_gettime64();
         if(pressed & CONT_X) { x_down = t; x_used = 0; }
         if((now & CONT_X) && !x_used && t - x_down > 900) {
-            set_extent(sigma_k > 2.25f ? 2.0f : SIGMA_K);
+            set_extent(sigma_k < 2.25f ? 2.5f : 2.0f);
             x_used = 1;
         }
         if(!(now & CONT_X) && x_held && !x_used)
