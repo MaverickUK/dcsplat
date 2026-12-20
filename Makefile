@@ -66,7 +66,7 @@ build/jingleb.adpcm: tools/make_music.py tools/aica_adpcm.py
 	python3 tools/make_music.py --leak --jingle $@
 
 dcsplat-cd.elf: src/main.o
-	kos-cc -o $@ src/main.o
+	kos-cc -o $@ src/main.o -lkosfat
 
 disc: dcsplat-cd.elf $(DISC_FILES)
 	rm -rf $(DISC_DIR)
@@ -80,9 +80,10 @@ disc: dcsplat-cd.elf $(DISC_FILES)
 # For DreamShell's file manager (no disc emulation): five scenes, both music
 # encodings and the textures in a romdisk inside one binary.
 SD_DIR = build/sdrom
-# Every baked scene: they live in RAM with the program (about 1 MB each), and
-# all ten leave about 1.2 MB of the 16 MB free.
-SD_SCENES = $(basename $(notdir $(wildcard romdisk/*.gsp)))
+# The scenes built in, as a fallback for when the card has no /dcsplat folder
+# (and for Flycast, which has no SD adapter). Each costs about 1 MB of RAM,
+# and DreamShell wouldn't launch a 13 MB program with all ten.
+SD_SCENES = 00-plush 01-splat-garden 02-sneaker 04-bicycle 08-living-room
 
 dcsplat-sd.elf: src/main.o $(DISC_FILES)
 	rm -rf $(SD_DIR) && mkdir -p $(SD_DIR)
@@ -93,7 +94,7 @@ dcsplat-sd.elf: src/main.o $(DISC_FILES)
 	kos-cc -o build/sdrom_tmp.o -c build/sdrom_tmp.c
 	$(KOS_CC) -o build/sdrom.o -r build/sdrom_tmp.o -L$(KOS_BASE)/lib/$(KOS_ARCH) \
 	    -L$(KOS_BASE)/addons/lib/$(KOS_ARCH) -L$(KOS_PORTS)/lib -Wl,--whole-archive -lromdiskbase -nostdlib
-	kos-cc -o $@ src/main.o build/sdrom.o
+	kos-cc -o $@ src/main.o build/sdrom.o -lkosfat
 
 dcsplat-sd.bin: dcsplat-sd.elf
 	$(KOS_OBJCOPY) -O binary $< $@
@@ -108,7 +109,7 @@ rm-elf:
 	-rm -f $(TARGET)
 
 $(TARGET): $(OBJS)
-	kos-cc -o $(TARGET) $(OBJS)
+	kos-cc -o $(TARGET) $(OBJS) -lkosfat
 
 run: $(TARGET)
 	$(FLYCAST) $(CURDIR)/$(TARGET)

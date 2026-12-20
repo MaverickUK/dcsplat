@@ -26,6 +26,8 @@
 #include <dc/sound/stream.h>
 #include <dc/spu.h>
 #include <assert.h>
+#include <dc/sd.h>
+#include <fat/fs_fat.h>
 #include <malloc.h>
 #include <unistd.h>
 
@@ -372,13 +374,44 @@ static float clip_y = 1e30f, scan_band = 1.0f;
 static float scene_lo[3], scene_hi[3];    /* subject bounds from the header */
 static void make_plaque(const char *title);
 
+/* Scenes on an SD card in the serial-port adapter, in /dcsplat on its first
+   (FAT) partition. They're read one at a time when the scene changes, so
+   the program stays small enough for DreamShell to launch. The adapter
+   shares the serial port with the debug console, so the console goes quiet
+   while the card is mounted. Flycast has no SD adapter: the mount fails and
+   the scenes come from the romdisk instead. */
+static kos_blockdev_t sd_dev;
+static int sd_mounted;
+static const char *scene_source = "RD";
+
+static void mount_sd(void) {
+    uint8_t ptype;
+    dbgio_dev_select("null");
+    if(sd_init() == 0) {
+        if(sd_blockdev_for_partition(0, &sd_dev, &ptype) == 0 && fs_fat_init() == 0 &&
+           fs_fat_mount("/sd", &sd_dev, FS_FAT_MOUNT_READONLY) == 0) {
+            sd_mounted = 1;
+            return;                        /* the console stays off */
+        }
+        sd_shutdown();
+    }
+    dbgio_dev_select("scif");
+    printf("no SD card: scenes from the romdisk\n");
+}
+
+static void load_tick(void);
+
 static int by_name(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
 
 static void find_scenes(void) {
-    static const char *const dirs[] = { "/cd/scenes", "/rd" };
+    static const char *const dirs[] = { "/sd/dcsplat", "/cd/scenes", "/rd" };
+    static const char *const names[] = { "SD", "CD", "RD" };
     for(size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]) && !scene_count; d++) {
+        if(d == 0 && !sd_mounted)
+            continue;
+        scene_source = names[d];
         DIR *dir = opendir(dirs[d]);
         if(!dir)
             continue;
@@ -412,10 +445,17 @@ static int load_scene(int idx) {
     int n = (int)hdr.count;
     if(n > MAX_SPLATS)
         n = MAX_SPLATS;
-    if((int)fread(splats, sizeof(splat_t), n, f) != n) {
-        printf("short read in %s\n", path);
-        fclose(f);
-        return -1;
+    /* In pieces, keeping the music fed and the watchdog quiet: the SD card
+       reads at only a few hundred KB/s. */
+    for(int done = 0; done < n; ) {
+        int k = n - done < 1024 ? n - done : 1024;
+        if((int)fread(splats + done, sizeof(splat_t), k, f) != k) {
+            printf("short read in %s\n", path);
+            fclose(f);
+            return -1;
+        }
+        done += k;
+        load_tick();
     }
     fclose(f);
 
@@ -2123,10 +2163,11 @@ static void render_hud(const pvr_stats_t *st) {
         }
         /* IN: times the HUD was switched (B). ERR: the PVR's error interrupts
            since start-up (ISP, strip, parameter, OPB, TA input, TA overflow). */
-        snprintf(line, sizeof(line), "IN %lu  GL %lu  ERR %lu %lu %lu %lu %lu %lu", (unsigned long)hud_toggles,
+        snprintf(line, sizeof(line), "IN %lu  GL %lu  ERR %lu %lu %lu %lu %lu %lu  %s", (unsigned long)hud_toggles,
                  (unsigned long)pad_glitches,
                  (unsigned long)pvr_errs[0], (unsigned long)pvr_errs[1], (unsigned long)pvr_errs[2],
-                 (unsigned long)pvr_errs[3], (unsigned long)pvr_errs[4], (unsigned long)pvr_errs[5]);
+                 (unsigned long)pvr_errs[3], (unsigned long)pvr_errs[4], (unsigned long)pvr_errs[5],
+                 scene_source);
         hud_text(16, size_mode ? 196 : 178, line, 0xff80c0ff);
         if(warn_text[0])
             hud_text(16, 214, warn_text, 0xffff6060);
@@ -2424,6 +2465,13 @@ static void music_switch_variant(void) {
     music_sent = 0;
     music_fade = 0.0f;
     snd_stream_start_adpcm(music_stream, MUSIC_RATE, 1);
+}
+
+/* Called during a long load. */
+static void load_tick(void) {
+    heartbeat++;
+    if(music_playing)
+        snd_stream_poll(music_stream);
 }
 
 /* Keep the stream fed and fade towards on/off: in over 4 s, out over 1 s. */
@@ -3229,11 +3277,14 @@ int main(int argc, char **argv) {
     if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order)
         fatal_screen("OUT OF MEMORY");
     DIAG("find_scenes");
+#ifndef DCSPLAT_SHOTS
+    mount_sd();                             /* the tour prints over the serial port */
+#endif
     find_scenes();
     PROBE(5);
     DIAG("found %d scenes", scene_count);
     if(!scene_count)
-        fatal_screen("NO SCENES FOUND ON CD OR ROMDISK");
+        fatal_screen("NO SCENES FOUND ON SD, CD OR ROMDISK");
     scene_index = -1;
     change_scene(+1);
     DIAG("scene loaded: %d", scene_index);

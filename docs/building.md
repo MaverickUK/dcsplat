@@ -12,7 +12,9 @@ make                              # build dcsplat.elf
 make run                          # launch it in Flycast
 ```
 
-`make sd` builds `dcsplat-sd.bin` for launching from an SD card (for example from DreamShell): the program with every baked scene and the music in a romdisk, all held in the Dreamcast's 16 MB of RAM. The ten scenes take about 10 MB and leave about 1.2 MB free (the program prints the free memory at start-up), so that is about the limit. More scenes would have to be read from the disc or the SD card as they're needed.
+`make sd` builds `dcsplat-sd.bin` for launching from an SD card in the serial-port adapter (for example from DreamShell). Copy `romdisk/*.gsp` into a `dcsplat` folder at the top of the card: the demo mounts the card itself and reads each scene from there when it's shown, so any number of scenes fit. The program also carries five scenes in a romdisk, used when the card has no `dcsplat` folder and in Flycast, which has no SD adapter. The stats line ends `SD` or `RD` to say which it's using.
+
+The romdisk lives in the Dreamcast's 16 MB of RAM with the program, at about 1 MB a scene. With all ten built in the program was 13 MB, which DreamShell wouldn't launch, so the rest are on the card. The serial port can't carry debug output while the card is mounted, so the console log stops there.
 
 Scenes are defined in [`tools/scenes.json`](../tools/scenes.json): source file, conversion options and default camera. [`tools/preview.py`](../tools/preview.py) is a Python reference renderer with the same maths as the demo, which renders any `.gsp` to a PNG. [`tools/gallery.py`](../tools/gallery.py) bakes every scene and reports how heavily it loads the PowerVR.
 
