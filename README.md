@@ -124,12 +124,13 @@ Flycast's timings come from its CPU emulation, not from real hardware. It doesn'
 |---|---|
 | A | Automatic camera on/off (stick or triggers take over) |
 | A (hold 1 s) | Resolution 640×480 ↔ 320×240 (a quarter of the pixels for the fill-rate-bound PowerVR) |
-| B (tap) | On-screen stats on/off |
+| B (tap) | On-screen stats on/off (presses shorter than 40 ms are ignored; the stats' `GL` count shows how many) |
 | B (hold 1 s) | Music on/off |
 | X (tap) | Glass case on/off |
 | X (hold 1 s) | Splat extent 2.0σ ↔ 2.5σ (2.5σ keeps more of each splat's tail, for about 35% more fill) |
 | Y (tap) | Light mode |
 | Y (hold 1 s) | Music encoding A ↔ B (disc only; see below) |
+| Start or A on the title screen | Start the demo (other buttons don't leave the title, so the jingle plays out) |
 | Y on the title screen | Benchmark |
 | Start (tap) | Splat size (1×, ½×, ¼×) to see individual Gaussians |
 | Start (hold 1 s) | Switch translucency sorting: PowerVR autosort ↔ CPU presort |
@@ -164,6 +165,8 @@ make scenes                       # bake them into romdisk/*.gsp
 make                              # build dcsplat.elf
 make run                          # launch it in Flycast
 ```
+
+`make sd` builds `dcsplat-sd.bin` for launching from an SD card (for example from DreamShell): the program with every baked scene and the music in a romdisk, all held in the Dreamcast's 16 MB of RAM. The ten scenes take about 10 MB and leave about 1.2 MB free (the program prints the free memory at start-up), so that is about the limit. More scenes would have to be read from the disc or the SD card as they're needed.
 
 Scenes are defined in [`tools/scenes.json`](tools/scenes.json): source file, conversion options and default camera. [`tools/preview.py`](tools/preview.py) is a Python reference renderer with the same maths as the demo, which renders any `.gsp` to a PNG. [`tools/gallery.py`](tools/gallery.py) bakes every scene and reports how heavily it loads the PowerVR.
 

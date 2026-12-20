@@ -26,6 +26,8 @@
 #include <dc/sound/stream.h>
 #include <dc/spu.h>
 #include <assert.h>
+#include <malloc.h>
+#include <unistd.h>
 
 /* Diagnostic build (-DDCSPLAT_DIAG): progress checkpoints printed to the
    screen through KOS's framebuffer console, to find where start-up stalls on
@@ -69,9 +71,10 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
    focal); 2D (HUD, title, logo) is laid out in 640x480 and scaled. */
 static float res_scale = 1.0f;
 static int lowres;
-/* HUD glyph pixel size, in the 640x480 layout: 3, or at 320x240 2 (one whole
-   screen pixel; 1.5 would make uneven letters). */
-#define HUD_P (lowres ? 2.0f : 3.0f)
+/* HUD font pixel, in the 640x480 layout: 2, which is two screen pixels at
+   640x480 and exactly one at 320x240. A character cell is 6x8 font pixels. */
+#define HUD_P 2.0f
+#define HUD_ADVANCE (6.0f * HUD_P)
 #define SCREEN_W (640.0f * res_scale)
 #define SCREEN_H (480.0f * res_scale)
 #define VIRT_W 640.0f
@@ -247,6 +250,7 @@ static int detail_level = DETAIL_DEFAULT;
 static int detail_cap = MAX_SPLATS;
 static int director_on = 1;               /* automatic camera; manual input turns it off */
 static int show_hud = 1;
+static volatile uint32_t pad_glitches;   /* phantom presses the debounce caught */
 static uint32_t hud_toggles;              /* shown in the HUD: tells a flaky B button from lost frames */
 static int size_mode;                     /* 0 = 1x, 1 = 0.5x, 2 = 0.25x */
 static const float size_mul[3] = { 1.0f, 0.5f, 0.25f };
@@ -1935,7 +1939,7 @@ static void draw_watermark(float t) {
 static void hud_text(float x, float y, const char *str, uint32_t col);
 
 static void hud_text_centred(float y, const char *str, uint32_t col) {
-    hud_text(VIRT_W * 0.5f - (strlen(str) * 4.0f * HUD_P - HUD_P) * 0.5f, y, str, col);
+    hud_text(VIRT_W * 0.5f - (strlen(str) * HUD_ADVANCE - HUD_P) * 0.5f, y, str, col);
 }
 
 #ifdef DCSPLAT_DIAG
@@ -1964,7 +1968,7 @@ static void render_title(float t) {
         hud_text_centred(326, "GAUSSIAN SPLATTING ON THE DREAMCAST", 0xffc0cad6);
         hud_text_centred(352, "A CAMERA  B HUD  X GLASS  Y LIGHT  START SIZE", 0xfff0f4f8);
         hud_text_centred(370, "DPAD SCENES AND DETAIL  STICK AND TRIGGERS MOVE", 0xfff0f4f8);
-        hud_text_centred(388, "HOLD: A 320X240  B MUSIC  X EXTENT  Y CODEC  START SORT", 0xfff0f4f8);
+        hud_text_centred(388, "HOLD  A RES  B MUSIC  X EXTENT  Y CODEC  START SORT", 0xfff0f4f8);
         hud_text_centred(416, title_url, 0xffffc83d);
         if(((int)(t * 2.0f)) & 1)
             hud_text_centred(446, "PRESS START    Y FOR BENCHMARK", 0xffffffff);
@@ -1983,33 +1987,40 @@ static void render_title(float t) {
 }
 
 /* ------------------------------------------------------------------------ */
-/* Tiny HUD: 3x5 pixel font drawn as opaque quads (no BIOS font needed)      */
+/* HUD text: a 5x7 pixel font drawn as opaque quads (no BIOS font needed)    */
 /* ------------------------------------------------------------------------ */
 
-static const char *const glyph_src[] = {
-    "0111101101101111", "1010110010010111", "2111001111100111", "3111001111001111",
-    "4101101111001001", "5111100111001111", "6111100111101111", "7111001001001001",
-    "8111101111101111", "9111101111001111", "A010101111101101", "B110101110101110",
-    "C011100100100011", "D110101101101110", "E111100110100111", "F111100110100100",
-    "G011100101101011", "H101101111101101", "I111010010010111", "J001001001101010",
-    "K101101110101101", "L100100100100111", "M101111111101101", "N110101101101101",
-    "O010101101101010", "P110101110100100", "Q010101101110011", "R110101110101101",
-    "S011100010001110", "T111010010010010", "U101101101101111", "V101101101101010",
-    "W101101111111101", "X101101010101101", "Y101101010010010", "Z111001010100111",
-    ".000000000000010", "/001001010100100", ":000010000010000", "-000000111000000",
-    ",000000000010100", "+000010111010000",
+/* Each row is 5 bits, the leftmost pixel in bit 4. Lower case is drawn as
+   upper case. */
+static const struct { char ch; uint8_t rows[7]; } glyph_src[] = {
+    {'0', {0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}}, {'1', {0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}}, {'2', {0x0e,0x11,0x01,0x02,0x04,0x08,0x1f}},
+    {'3', {0x1f,0x02,0x04,0x02,0x01,0x11,0x0e}}, {'4', {0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}}, {'5', {0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}},
+    {'6', {0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}}, {'7', {0x1f,0x01,0x02,0x04,0x08,0x08,0x08}}, {'8', {0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}},
+    {'9', {0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}}, {'A', {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}}, {'B', {0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}},
+    {'C', {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}}, {'D', {0x1c,0x12,0x11,0x11,0x11,0x12,0x1c}}, {'E', {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}},
+    {'F', {0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}}, {'G', {0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}}, {'H', {0x11,0x11,0x11,0x1f,0x11,0x11,0x11}},
+    {'I', {0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}}, {'J', {0x07,0x02,0x02,0x02,0x02,0x12,0x0c}}, {'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
+    {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1f}}, {'M', {0x11,0x1b,0x15,0x15,0x11,0x11,0x11}}, {'N', {0x11,0x11,0x19,0x15,0x13,0x11,0x11}},
+    {'O', {0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}}, {'P', {0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}}, {'Q', {0x0e,0x11,0x11,0x11,0x15,0x12,0x0d}},
+    {'R', {0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}}, {'S', {0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}}, {'T', {0x1f,0x04,0x04,0x04,0x04,0x04,0x04}},
+    {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0e}}, {'V', {0x11,0x11,0x11,0x11,0x11,0x0a,0x04}}, {'W', {0x11,0x11,0x11,0x15,0x15,0x15,0x0a}},
+    {'X', {0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}}, {'Y', {0x11,0x11,0x11,0x0a,0x04,0x04,0x04}}, {'Z', {0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}},
+    {'.', {0x00,0x00,0x00,0x00,0x00,0x0c,0x0c}}, {'/', {0x00,0x01,0x02,0x04,0x08,0x10,0x00}}, {':', {0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00}},
+    {'-', {0x00,0x00,0x00,0x1f,0x00,0x00,0x00}}, {',', {0x00,0x00,0x00,0x00,0x0c,0x04,0x08}}, {'+', {0x00,0x04,0x04,0x1f,0x04,0x04,0x00}},
+    {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}, {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
+    {'?', {0x0e,0x11,0x01,0x02,0x04,0x00,0x04}}, {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}}, {'=', {0x00,0x00,0x1f,0x00,0x1f,0x00,0x00}},
+    {'\'', {0x0c,0x04,0x08,0x00,0x00,0x00,0x00}}, {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}}, {'>', {0x08,0x04,0x02,0x01,0x02,0x04,0x08}},
+    {'_', {0x00,0x00,0x00,0x00,0x00,0x00,0x1f}}, {'*', {0x00,0x04,0x15,0x0e,0x15,0x04,0x00}}, {'#', {0x0a,0x0a,0x1f,0x0a,0x1f,0x0a,0x0a}},
+    {'~', {0x00,0x00,0x08,0x15,0x02,0x00,0x00}}, {'\\', {0x00,0x10,0x08,0x04,0x02,0x01,0x00}},
 };
 
-static uint16_t glyph_bits(char ch) {
-    for(size_t g = 0; g < sizeof(glyph_src) / sizeof(glyph_src[0]); g++) {
-        if(glyph_src[g][0] == ch) {
-            uint16_t b = 0;
-            for(int i = 0; i < 15; i++)
-                b = (uint16_t)((b << 1) | (glyph_src[g][1 + i] == '1'));
-            return b;
-        }
-    }
-    return 0;
+static const uint8_t *glyph_rows(char ch) {
+    if(ch >= 'a' && ch <= 'z')
+        ch -= 'a' - 'A';
+    for(size_t g = 0; g < sizeof(glyph_src) / sizeof(glyph_src[0]); g++)
+        if(glyph_src[g].ch == ch)
+            return glyph_src[g].rows;
+    return NULL;
 }
 
 static void hud_quad(float x, float y, float w, float h, uint32_t col) {
@@ -2022,19 +2033,27 @@ static void hud_quad(float x, float y, float w, float h, uint32_t col) {
 }
 
 static void hud_text(float x, float y, const char *str, uint32_t col) {
-    const float p = HUD_P;
+    const float p = HUD_P;                     /* one font pixel, in the 640x480 layout */
     if(lowres) {                               /* start on a whole screen pixel */
         x = 2.0f * floorf(x * 0.5f);
         y = 2.0f * floorf(y * 0.5f);
     }
     const float sh = lowres ? 2.0f : 1.0f;     /* shadow offset: one screen pixel */
-    for(; *str; str++, x += 4 * p) {
-        uint16_t b = glyph_bits(*str);
-        for(int i = 0; i < 15; i++) {
-            if(b & (1 << (14 - i))) {
-                float qx = x + (i % 3) * p, qy = y + (i / 3) * p;
-                hud_quad(qx + sh, qy + sh, p, p, 0xff000000);
-                hud_quad(qx, qy, p, p, col);
+    for(; *str; str++, x += HUD_ADVANCE) {
+        const uint8_t *rows = glyph_rows(*str);
+        if(!rows)
+            continue;
+        /* One quad per horizontal run of pixels (and one for its shadow) */
+        for(int r = 0; r < 7; r++) {
+            for(int c = 0; c < 5; ) {
+                if(!(rows[r] & (0x10 >> c))) { c++; continue; }
+                int e = c;
+                while(e < 5 && (rows[r] & (0x10 >> e)))
+                    e++;
+                float qx = x + c * p, qy = y + r * p, w = (e - c) * p;
+                hud_quad(qx + sh, qy + sh, w, p, 0xff000000);
+                hud_quad(qx, qy, w, p, col);
+                c = e;
             }
         }
     }
@@ -2104,7 +2123,8 @@ static void render_hud(const pvr_stats_t *st) {
         }
         /* IN: times the HUD was switched (B). ERR: the PVR's error interrupts
            since start-up (ISP, strip, parameter, OPB, TA input, TA overflow). */
-        snprintf(line, sizeof(line), "IN %lu  ERR %lu %lu %lu %lu %lu %lu", (unsigned long)hud_toggles,
+        snprintf(line, sizeof(line), "IN %lu  GL %lu  ERR %lu %lu %lu %lu %lu %lu", (unsigned long)hud_toggles,
+                 (unsigned long)pad_glitches,
                  (unsigned long)pvr_errs[0], (unsigned long)pvr_errs[1], (unsigned long)pvr_errs[2],
                  (unsigned long)pvr_errs[3], (unsigned long)pvr_errs[4], (unsigned long)pvr_errs[5]);
         hud_text(16, size_mode ? 196 : 178, line, 0xff80c0ff);
@@ -2434,6 +2454,39 @@ static void music_update(float dt) {
 #define ATTRACT_MS 12000
 static uint64_t last_input_ms;
 
+/* The buttons, debounced. A thread samples the pad every 5 ms, and a button
+   only changes state once the new state has held for PAD_DEBOUNCE_MS: a pad
+   on the console sent short phantom B presses, which flicked the HUD on and
+   off and skipped the title. Each phantom press is counted for the HUD. */
+#define PAD_DEBOUNCE_MS 40
+static volatile uint32_t pad_buttons;
+
+static void *pad_thread(void *arg) {
+    uint32_t stable = 0, pending = 0;
+    uint64_t since[32] = {0};
+    (void)arg;
+    for(;;) {
+        maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+        cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
+        uint32_t raw = st ? st->buttons : 0, diff = raw ^ stable;
+        uint64_t t = timer_ms_gettime64();
+        for(int b = 0; b < 32; b++) {
+            uint32_t m = 1u << b;
+            if(diff & m) {
+                if(!(pending & m)) { pending |= m; since[b] = t; }
+                else if(t - since[b] >= PAD_DEBOUNCE_MS) { stable ^= m; pending &= ~m; }
+            } else if(pending & m) {
+                pending &= ~m;
+                if(!(stable & m))
+                    pad_glitches++;            /* a press too short to be real */
+            }
+        }
+        pad_buttons = stable;
+        thd_sleep(5);
+    }
+    return NULL;
+}
+
 static int handle_input(void) {
     static uint32_t prev;
     maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
@@ -2444,7 +2497,7 @@ static int handle_input(void) {
         return 0;
 
     static int prev_start_held;
-    uint32_t now = st->buttons, pressed = now & ~prev;
+    uint32_t now = pad_buttons, pressed = now & ~prev;
     prev = now;
     if(now || st->ltrig > 8 || st->rtrig > 8 || abs(st->joyx) > 12 || abs(st->joyy) > 12)
         last_input_ms = timer_ms_gettime64();
@@ -2643,9 +2696,7 @@ static void bench_results(int pass) {
     pvr_set_bg_color(TITLE_BG);
     int held = 1;
     for(;;) {
-        maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
-        cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
-        int any = st && st->buttons;
+        int any = pad_buttons != 0;
         if(any && !held)
             break;
         held = any;
@@ -2889,6 +2940,7 @@ static void crash_install(void) {
     assert_set_handler(crash_assert);
     main_thread = thd_get_current();
     thd_create(1, watchdog, NULL);
+    thd_create(1, pad_thread, NULL);
 }
 
 /* Something essential failed: say so on screen, forever. */
@@ -3206,6 +3258,15 @@ int main(int argc, char **argv) {
     music_load();
     DIAG("music %s, jingle %s", music_data ? "ok" : "none", jingle_data ? "ok" : "none");
     PROBE(7);
+    {
+        /* RAM left: the free heap, plus what lies between the heap's end and
+           the top of the 16 MB (less the main stack). */
+        struct mallinfo mi = mallinfo();
+        unsigned long top = 0x8d000000UL - 64 * 1024, brk = (unsigned long)sbrk(0);
+        printf("memory: program+romdisk end %p, heap %d KB used, %lu KB free\n",
+               (void *)&end, mi.uordblks / 1024,
+               (unsigned long)(mi.fordblks + (top > brk ? top - brk : 0)) / 1024);
+    }
 
     printf("dcsplat: A=auto camera B=HUD X=glass case Y=light mode Start=splat size "
            "Dpad L/R=scene Dpad U/D=detail Stick=orbit L/R=zoom A+B+X+Y+Start=quit\n");
@@ -3243,14 +3304,15 @@ int main(int argc, char **argv) {
         break;                              /* hardware test: straight to the demo */
 #endif
         float t = (float)(timer_ms_gettime64() - start_ms) / 1000.0f;
-        maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
-        cont_state_t *st = dev ? (cont_state_t *)maple_dev_status(dev) : NULL;
         static int held = 1;                 /* ignore a button still held from boot */
-        int any = st && st->buttons;
+        /* Only Start or A leaves the title (B, X and the D-pad don't), so a
+           stray press doesn't cut the jingle short. */
+        uint32_t btn = pad_buttons;
+        int any = (btn & (CONT_START | CONT_A | CONT_Y)) != 0;
 #ifdef DCSPLAT_AUTOBENCH
         if(t > 1.0f) { bench_start(); break; }   /* test build: straight into the benchmark */
 #endif
-        if(any && !held && t > 0.5f && (st->buttons & CONT_Y)) {
+        if(any && !held && t > 0.5f && (btn & CONT_Y)) {
             bench_start();                  /* Y on the title: run the benchmark */
             break;
         }

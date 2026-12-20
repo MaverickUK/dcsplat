@@ -80,7 +80,9 @@ disc: dcsplat-cd.elf $(DISC_FILES)
 # For DreamShell's file manager (no disc emulation): five scenes, both music
 # encodings and the textures in a romdisk inside one binary.
 SD_DIR = build/sdrom
-SD_SCENES = 00-plush 01-splat-garden 02-sneaker 04-bicycle 08-living-room
+# Every baked scene: they live in RAM with the program (about 1 MB each), and
+# all ten leave about 1.2 MB of the 16 MB free.
+SD_SCENES = $(basename $(notdir $(wildcard romdisk/*.gsp)))
 
 dcsplat-sd.elf: src/main.o $(DISC_FILES)
 	rm -rf $(SD_DIR) && mkdir -p $(SD_DIR)
