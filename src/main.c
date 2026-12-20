@@ -662,7 +662,11 @@ static void setup_pvr(void) {
         .opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_32,
                        PVR_BINSIZE_0, PVR_BINSIZE_16 },
         .vertex_buf_size = MAX_SPLATS * BYTES_PER_SPLAT + 64 * 1024,
+#ifdef DCSPLAT_LOWVRAM
+        .opb_overflow_count = 4,              /* test: leave ~1.5 MB of VRAM free */
+#else
         .opb_overflow_count = 20,             /* hot tiles hold thousands of splats */
+#endif
     };
     DIAG("pvr_init");
     pvr_init(&params);
