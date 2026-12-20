@@ -166,7 +166,9 @@ enum { LIGHT_OFF, LIGHT_FOG, LIGHT_GLOW, LIGHT_DIFFUSE, LIGHT_DIFFUSE_FOG, LIGHT
 static const char *const light_names[LIGHT_MODES] = {
     "BAKED", "FOG HEADLAMP", "POINT GLOW", "DIFFUSE", "DIFFUSE + FOG"
 };
-static int light_mode = LIGHT_DIFFUSE;
+/* Off by default: the captured colours as they are, with no relighting
+   work on the CPU and no light marker to draw. Y cycles the lit modes. */
+static int light_mode = LIGHT_OFF;
 static int music_variant;                 /* 0 = encoding A, 1 = B (see music_load) */
 static uint32_t *lit_cols;                /* cached diffuse colours, see update_lighting() */
 static int lit_phase, lit_valid;
@@ -2415,7 +2417,7 @@ static void bench_start(void) {
     bench_t = 0.0f;
     director_on = 0;
     show_hud = 1;
-    light_mode = LIGHT_DIFFUSE;
+    light_mode = LIGHT_OFF;                 /* the default, as people will see it */
     show_case = 1;
     size_mode = 0;
     set_extent(SIGMA_K);
