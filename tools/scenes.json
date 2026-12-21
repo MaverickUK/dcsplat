@@ -69,6 +69,24 @@
       "source": "playroom-7k.splat", "url": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/playroom/playroom-7k.splat",
       "args": ["--flip-y", "--auto-level"],
       "camera": {"az": 3.14, "el": 0.3, "dist": 2.5, "ty": 1.0}
+    },
+    {
+      "id": "jellyfish", "title": "Jellyfish", "kind": "Procedural",
+      "blurb": "Three translucent bells with bright rims, swaying tentacles and frilly oral arms, in drifting marine snow.",
+      "source": null, "args": ["--procedural", "jellyfish"],
+      "camera": {"az": 0.5, "el": 0.15, "dist": 9.0, "ty": 1.8}
+    },
+    {
+      "id": "fireworks", "title": "Fireworks", "kind": "Procedural",
+      "blurb": "Peony bursts of streaks drooping under gravity, a gold willow and rising trails, reflected in dark water.",
+      "source": null, "args": ["--procedural", "fireworks"],
+      "camera": {"az": 0.0, "el": 0.1, "dist": 9.0, "ty": 2.8}
+    },
+    {
+      "id": "aurora", "title": "Aurora", "kind": "Procedural",
+      "blurb": "Curtains of light, green at the foot to violet at the top, all round a snowfield ringed with pines, under the stars.",
+      "source": null, "args": ["--procedural", "aurora"],
+      "camera": {"az": 0.0, "el": 0.05, "dist": 5.0, "ty": 3.3}
     }
   ]
 }

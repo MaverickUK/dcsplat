@@ -285,6 +285,9 @@ def main():
     ap.add_argument("--camera", default="0.6,0.3,10,1.3",
                     help="default orbit camera: az,el,dist,target_y")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--procedural", default="garden",
+                    help="with no --ply/--splat: which built-in scene (garden, galaxy, jellyfish, "
+                         "aurora, fireworks, orrery)")
     args = ap.parse_args()
 
     if args.ply or args.splat:
@@ -309,9 +312,15 @@ def main():
         cov = None
     else:
         rng = np.random.default_rng(args.seed)
-        pos, cov, rgb, alpha = procedural(rng)
+        weight = 1.0
+        if args.procedural == "garden":
+            pos, cov, rgb, alpha = procedural(rng)
+        else:
+            import procedural_scenes
+            pos, cov, rgb, alpha, weight = procedural_scenes.SCENES[args.procedural](rng)
+        print(f"procedural {args.procedural}: {len(pos)} splats")
         ev = np.linalg.eigvalsh(cov)
-        importance = alpha * np.sqrt(ev[:, 2] * ev[:, 1])
+        importance = alpha * np.sqrt(ev[:, 2] * ev[:, 1]) * weight
         scale = quat = None
 
     order = np.argsort(-importance)[: args.max]

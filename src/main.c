@@ -1191,6 +1191,13 @@ static void emit_round_sprite(const uint32_t *hs, float sx, float sy, float iz,
     DR_COMMIT(q);
 }
 
+/* The marker's depth (1/z), or 0 if it's behind the camera. */
+static float light_marker_iz(void) {
+    float x = light_pos[0], y = light_pos[1], z = light_pos[2];
+    mat_trans_single3_nodiv(x, y, z);
+    return z < 0.25f ? 0.0f : frsqrt(z * z);
+}
+
 static void draw_light_marker(void) {
     float x = light_pos[0], y = light_pos[1], z = light_pos[2];
     mat_trans_single3_nodiv(x, y, z);
@@ -1205,7 +1212,7 @@ static void draw_light_marker(void) {
 }
 
 static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3);
+                           uint32_t h2, uint32_t h3, float light_iz);
 
 static inline __attribute__((always_inline)) void render_splats_mode(const int mode, const int scan,
                                                                      const int presort) {
@@ -1365,10 +1372,11 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         drawn++;
     }
 
+    const int marker = mode != LIGHT_OFF && mode != LIGHT_FOG;
     if(presort)
-        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3);
-    if(mode != LIGHT_OFF && mode != LIGHT_FOG)
-        draw_light_marker();
+        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3, marker ? light_marker_iz() : 0.0f);
+    else if(marker)
+        draw_light_marker();                         /* autosort puts it in its place */
     if(has_case && show_case)
         draw_glass(presort ? 2 : 0);                 /* presort: the facing panes last */
     if(trans_state != TRANS_NONE)
@@ -1817,16 +1825,30 @@ static void draw_glass(int which) {
         }
     }
 
-    if(which == 1)
-        return;
-    /* Metal edges: the 12 box edges as thin screen-space quads, in pieces. */
+    /* Metal edges: the 12 box edges as thin screen-space quads, in pieces.
+       Presort: an edge farther from the camera than the case's centre goes
+       with the back panes, before the splats, so the object hides it. */
     static const int edges[12][2] = {
         {0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}
     };
     const float level = lit ? 0.45f : 1.0f;
     const uint32_t ec = pack_rgb(0.78f * level, 0.86f * level, 0.94f * level, 0x70);
+    float ctr[3], dc = 0.0f;
+    for(int ax = 0; ax < 3; ax++) {
+        ctr[ax] = 0.5f * (case_lo[ax] + case_hi[ax]);
+        dc += (cam_eye[ax] - ctr[ax]) * (cam_eye[ax] - ctr[ax]);
+    }
     for(int e = 0; e < 12; e++) {
         const float *ea = c[edges[e][0]], *eb = c[edges[e][1]];
+        if(which) {
+            float de = 0.0f;
+            for(int ax = 0; ax < 3; ax++) {
+                float m = 0.5f * (ea[ax] + eb[ax]) - cam_eye[ax];
+                de += m * m;
+            }
+            if((de > dc) != (which == 1))
+                continue;
+        }
         for(int sgi = 0; sgi < EDGE_SEGS; sgi++) {
             float pa[3], pb[3];
             for(int ax = 0; ax < 3; ax++) {
@@ -1840,11 +1862,16 @@ static void draw_glass(int which) {
 
 /* Presort: counting sort on depth (1/z quantised over this frame's own range,
    far first), then stream the sprites to the Tile Accelerator in that order. */
+/* light_iz: the light marker's depth, to draw it in its place among the
+   splats (so the model hides it when it passes behind); 0 for none. */
 static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3) {
+                           uint32_t h2, uint32_t h3, float light_iz) {
     static uint32_t count[SORT_BUCKETS];
-    if(n <= 0)
+    if(n <= 0) {
+        if(light_iz > 0.0f)
+            draw_light_marker();
         return;
+    }
     float scale = (SORT_BUCKETS - 1) / (izmax - izmin + 1e-9f);
     memset(count, 0, sizeof(count));
     for(int i = 0; i < n; i++) {
@@ -1863,6 +1890,10 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
 
     for(int o = 0; o < n; o++) {
         const sorted_splat_t *r = &sort_recs[sort_order[o]];
+        if(light_iz > 0.0f && r->iz > light_iz) {   /* the first splat nearer than the light */
+            draw_light_marker();
+            light_iz = 0.0f;
+        }
         uint32_t *h = (uint32_t *)DR_TARGET();
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
         h[4] = r->col; h[5] = r->spec; h[6] = 0; h[7] = 0;
@@ -1879,6 +1910,8 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
         q[4].u = 0; q[5].u = spr_auv; q[6].u = spr_buv; q[7].u = spr_cuv;
         DR_COMMIT(q);
     }
+    if(light_iz > 0.0f)
+        draw_light_marker();                    /* nearer than every splat */
 }
 
 /* Diffuse lighting depends only on the light, not on the camera, and the light
@@ -2196,7 +2229,13 @@ static void detail_update(const pvr_stats_t *st) {
     if(ms <= 0.0f || ms > 5000.0f)
         return;
     float target = 900.0f / (float)fps;     /* 10% headroom */
-    int basis = last_drawn > 0 && last_drawn < detail_cap ? last_drawn : detail_cap;
+    /* Not while a scene scans in or out: only part of it is drawn, and the
+       cap would collapse to that part and take seconds to climb back. And
+       grow from the cap, not from what was drawn: splats culled off screen
+       would otherwise ratchet the cap down while the frame is cheap. */
+    if(trans_state != TRANS_NONE)
+        return;
+    int basis = detail_cap;
     if(ms > target) {
         float f = target / ms;
         if(f < 0.7f) f = 0.7f;              /* settle over a few frames */
@@ -3139,20 +3178,25 @@ static void fatal_screen(const char *msg) {
 /* tools/grab_shots.py. Needs Flycast's full framebuffer emulation.         */
 /* ------------------------------------------------------------------------ */
 
-typedef struct { int scene; float az, el, dist_mul; int light; const char *name; } shot_view_t;
+/* Each view names its scene by file (a romdisk with only some scenes in it
+   skips the rest: all of them don't fit in RAM together). */
+typedef struct { const char *scene; float az, el, dist_mul; int light; const char *name; } shot_view_t;
 static const shot_view_t shot_views[] = {
-    { 0, 0.60f, 0.36f, 1.18f, LIGHT_DIFFUSE, "plush" },
-    { 0, 0.62f, 0.10f, 0.82f, LIGHT_DIFFUSE, "plush-closeup" },
-    { 1, 0.60f, 0.30f, 1.00f, LIGHT_OFF,     "splat-garden" },
-    { 2, 0.90f, 0.38f, 1.18f, LIGHT_DIFFUSE, "sneaker" },
-    { 3, 0.60f, 0.30f, 1.60f, LIGHT_DIFFUSE, "bonsai" },
-    { 4, 1.57f, 0.36f, 1.20f, LIGHT_DIFFUSE, "bicycle" },
-    { 5, 2.10f, 0.40f, 1.20f, LIGHT_DIFFUSE, "kitchen" },
-    { 6, 2.10f, 0.40f, 1.20f, LIGHT_DIFFUSE, "garden-table" },
-    { 7, 0.00f, 0.30f, 1.00f, LIGHT_OFF,     "garden-wide" },
-    { 8, 3.14f, 0.30f, 1.00f, LIGHT_OFF,     "living-room" },
-    { 8, 3.14f, 0.30f, 1.00f, LIGHT_DIFFUSE, "living-room-lamp" },
-    { 9, 3.14f, 0.30f, 1.00f, LIGHT_OFF,     "playroom" },
+    { "plush", 0.60f, 0.36f, 1.18f, LIGHT_DIFFUSE, "plush" },
+    { "plush", 0.62f, 0.10f, 0.82f, LIGHT_DIFFUSE, "plush-closeup" },
+    { "splat-garden", 0.60f, 0.30f, 1.00f, LIGHT_OFF,     "splat-garden" },
+    { "sneaker", 0.90f, 0.38f, 1.18f, LIGHT_DIFFUSE, "sneaker" },
+    { "bonsai", 0.60f, 0.30f, 1.60f, LIGHT_DIFFUSE, "bonsai" },
+    { "bicycle", 1.57f, 0.36f, 1.20f, LIGHT_DIFFUSE, "bicycle" },
+    { "kitchen", 2.10f, 0.40f, 1.20f, LIGHT_DIFFUSE, "kitchen" },
+    { "garden-tight", 2.10f, 0.40f, 1.20f, LIGHT_DIFFUSE, "garden-table" },
+    { "garden-wide", 0.00f, 0.30f, 1.00f, LIGHT_OFF,     "garden-wide" },
+    { "living-room", 3.14f, 0.30f, 1.00f, LIGHT_OFF,     "living-room" },
+    { "living-room", 3.14f, 0.30f, 1.00f, LIGHT_DIFFUSE, "living-room-lamp" },
+    { "playroom", 3.14f, 0.30f, 1.00f, LIGHT_OFF,     "playroom" },
+    { "jellyfish", 0.50f, 0.15f, 1.00f, LIGHT_DIFFUSE, "jellyfish" },
+    { "fireworks", 0.00f, 0.10f, 1.00f, LIGHT_OFF,     "fireworks" },
+    { "aurora", 0.00f, 0.05f, 1.00f, LIGHT_OFF,     "aurora" },
 };
 #define SHOT_COUNT_VIEWS (int)(sizeof(shot_views) / sizeof(shot_views[0]))
 
@@ -3184,11 +3228,17 @@ static int shots_update(float dt) {
     if(idx < 0 || wait <= 0.0f) {
         if(idx >= 0)
             dump_front_buffer(shot_views[idx].name);
-        if(++idx >= SHOT_COUNT_VIEWS)
-            return 1;
+        int sc = -1;
+        while(sc < 0) {
+            if(++idx >= SHOT_COUNT_VIEWS)
+                return 1;
+            for(int i = 0; i < scene_count; i++)
+                if(strstr(scene_paths[i], shot_views[idx].scene))
+                    sc = i;
+        }
         const shot_view_t *v = &shot_views[idx];
-        if(v->scene != scene_index)
-            load_scene(v->scene);
+        if(sc != scene_index)
+            load_scene(sc);
         director_on = 0;
         show_hud = 0;
 #ifdef DCSPLAT_SHOTS_PRESORT

@@ -20,8 +20,10 @@ All screenshots are real frames from the Flycast emulator, captured by the demo 
 | Kitchen Table | Garden Table | Garden, Wide |
 | ![Living room](docs/screenshots/living-room.png) | ![Living room, lit](docs/screenshots/living-room-lamp.png) | ![Playroom](docs/screenshots/playroom.png) |
 | Living Room (enclosed) | Living Room, diffuse light | Playroom (enclosed) |
+| ![Jellyfish](docs/screenshots/jellyfish.png) | ![Fireworks](docs/screenshots/fireworks.png) | ![Aurora](docs/screenshots/aurora.png) |
+| Jellyfish (procedural) | Fireworks (procedural) | Aurora (procedural) |
 
-The scenes range from light to very heavy work for the graphics chip, so the demo doubles as a stress test. A single object puts thousands of splats into a few screen tiles. A room puts big, close splats over every pixel.
+The procedural scenes are built from maths by [`tools/procedural_scenes.py`](tools/procedural_scenes.py), so they need no download. The scenes range from light to very heavy work for the graphics chip, so the demo doubles as a stress test. A single object puts thousands of splats into a few screen tiles. A room puts big, close splats over every pixel.
 
 ## More
 

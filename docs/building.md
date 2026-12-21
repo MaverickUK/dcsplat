@@ -12,7 +12,7 @@ make                              # build dcsplat.elf
 make run                          # launch it in Flycast
 ```
 
-`make sd` builds `dcsplat-sd.bin` for launching from an SD card in the serial-port adapter (for example from DreamShell). Copy `romdisk/*.gsp` into a `dcsplat` folder at the top of the card. The demo mounts the card itself and reads each scene when it's shown, with a loading screen (a violet scan beam of splats that fills as the file arrives), so any number of scenes fit. The program carries only the music and logo, at 3.6 MB: with all ten scenes built in it was 13 MB, which DreamShell wouldn't launch. If the card can't be read, the demo says why on screen (no card, no partition, not FAT, no `dcsplat` folder).
+`make sd` builds `dcsplat-sd.bin` for launching from an SD card in the serial-port adapter (for example from DreamShell). Copy `romdisk/*.gsp` into a `dcsplat` folder at the top of the card. The demo mounts the card itself and reads each scene when it's shown, with a loading screen (a violet scan beam of splats that fills as the file arrives), so any number of scenes fit. The program carries only the music and logo, at 3.6 MB: with ten scenes built in it was 13 MB, which DreamShell wouldn't launch. If the card can't be read, the demo says why on screen (no card, no partition, not FAT, no `dcsplat` folder).
 
 Flycast has no SD adapter, so to try the SD build there, build some scenes in: `make sd SD_SCENES="00-plush 01-splat-garden"`. The serial port can't carry debug output while the card is mounted, so the console log stops there.
 

@@ -25,16 +25,16 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "romdisk"))
     args = ap.parse_args()
 
-    scenes = json.load(open(os.path.join(HERE, "scenes.json")))["scenes"]
-    if args.only:
-        keep = args.only.split(",")
-        scenes = [s for s in scenes if s["id"] in keep]
-
+    scenes = list(enumerate(json.load(open(os.path.join(HERE, "scenes.json")))["scenes"]))
     os.makedirs(args.out, exist_ok=True)
-    for old in glob.glob(os.path.join(args.out, "*.gsp")):
-        os.remove(old)
+    if args.only:                         # just these, keeping their numbers and the rest
+        keep = args.only.split(",")
+        scenes = [(i, s) for i, s in scenes if s["id"] in keep]
+    else:
+        for old in glob.glob(os.path.join(args.out, "*.gsp")):
+            os.remove(old)
 
-    for i, s in enumerate(scenes):
+    for i, s in scenes:
         src = s["source"] and os.path.join(CAPTURES, s["source"])
         if src and not os.path.exists(src):
             sys.exit(f"missing capture {src}: run tools/fetch_captures.py first")

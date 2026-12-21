@@ -4,7 +4,7 @@
 
 ## Offline: `tools/`
 
-1. **Import.** [`make_scene.py`](../tools/make_scene.py) reads a standard 3D Gaussian Splatting `.ply` or an antimatter15-style `.splat` file, or builds the procedural scene.
+1. **Import.** [`make_scene.py`](../tools/make_scene.py) reads a standard 3D Gaussian Splatting `.ply` or an antimatter15-style `.splat` file, or builds a procedural scene (`--procedural`: the splat garden, or the jellyfish, fireworks and aurora in [`procedural_scenes.py`](../tools/procedural_scenes.py), whose parts carry weights saying which matter most at low detail).
 2. **Level and frame.** `--auto-level` finds the floor or table the capture sits on (RANSAC, using only planes with the whole scene on one side), turns it level, and centres the subject.
 3. **Choose the 16,000 splats that matter.** Splats are ranked by opacity × screen area and the most important are kept. `--keep-radius` crops the background away from the subject first. Scenes in a glass case drop the few stray "floaters" outside the case.
 4. **Factor each covariance.** Each splat's 3×3 covariance Σ is stored as a factor M with Σ = M·Mᵀ (its axes scaled by their standard deviations). The spare fourth float of each column holds a lighting normal: the splat's shortest axis, scaled by how flat it is.
