@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Decode the screenshots that a -DDCSPLAT_SHOTS build prints over the serial
-console (base64 RGB565 frames between "SHOT name w h" and "ENDSHOT") into PNGs.
+console (base64 RGB888 or RGB565 frames between "SHOT name w h" and "ENDSHOT") into PNGs.
 
     python3 tools/grab_shots.py flycast.log docs/screenshots
 """
@@ -27,12 +27,15 @@ def main():
         elif line.startswith("~") and name:
             chunks.append(line[1:])
         elif line == "ENDSHOT" and name:
-            data = base64.b64decode("".join(chunks))[: w * h * 2]
-            px = np.frombuffer(data, "<u2").reshape(h, w).astype(np.uint32)
-            r = ((px >> 11) & 31) * 255 // 31
-            g = ((px >> 5) & 63) * 255 // 63
-            b = (px & 31) * 255 // 31
-            img = np.stack([r, g, b], 2).astype(np.uint8)
+            data = base64.b64decode("".join(chunks))
+            if len(data) >= w * h * 3:
+                img = np.frombuffer(data[: w * h * 3], np.uint8).reshape(h, w, 3)[:, :, ::-1]
+            else:
+                px = np.frombuffer(data[: w * h * 2], "<u2").reshape(h, w).astype(np.uint32)
+                r = ((px >> 11) & 31) * 255 // 31
+                g = ((px >> 5) & 63) * 255 // 63
+                b = (px & 31) * 255 // 31
+                img = np.stack([r, g, b], 2).astype(np.uint8)
             path = os.path.join(outdir, f"{name}.png")
             write_png(path, img)
             print(f"{path}  mean brightness {img.mean():.0f}")

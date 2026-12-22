@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-You need [KallistiOS](https://github.com/KallistiOS/KallistiOS) and its SH-4 toolchain (`utils/kos-chain`), plus Python 3 with numpy.
+You need [KallistiOS](https://github.com/KallistiOS/KallistiOS) and its SH-4 toolchain (`utils/kos-chain`), [SH4ZAM](https://github.com/gyrovorbis/sh4zam) from kos-ports, plus Python 3 with numpy.
 
 ```sh
 source /path/to/kos/environ.sh

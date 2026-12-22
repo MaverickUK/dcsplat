@@ -9,6 +9,8 @@ TARGET = dcsplat.elf
 OBJS = src/main.o romdisk.o
 KOS_ROMDISK_DIR = romdisk
 KOS_CFLAGS += -O3 -ffast-math -Wall
+LIBS = -lkosfat -lsh4zam \
+       -Wl,--defsym=_memcpy=_shz_memcpy,--defsym=_memset=_shz_memset,--defsym=_memmove=_shz_memmove
 
 FLYCAST ?= $(HOME)/dreamcast-sdk/flycast/build/Flycast.app/Contents/MacOS/Flycast
 
@@ -66,7 +68,7 @@ build/jingleb.adpcm: tools/make_music.py tools/aica_adpcm.py
 	python3 tools/make_music.py --leak --jingle $@
 
 dcsplat-cd.elf: src/main.o
-	kos-cc -o $@ src/main.o -lkosfat
+	kos-cc -o $@ src/main.o $(LIBS)
 
 disc: dcsplat-cd.elf $(DISC_FILES)
 	rm -rf $(DISC_DIR)
@@ -94,7 +96,7 @@ dcsplat-sd.elf: src/main.o $(DISC_FILES)
 	kos-cc -o build/sdrom_tmp.o -c build/sdrom_tmp.c
 	$(KOS_CC) -o build/sdrom.o -r build/sdrom_tmp.o -L$(KOS_BASE)/lib/$(KOS_ARCH) \
 	    -L$(KOS_BASE)/addons/lib/$(KOS_ARCH) -L$(KOS_PORTS)/lib -Wl,--whole-archive -lromdiskbase -nostdlib
-	kos-cc -o $@ src/main.o build/sdrom.o -lkosfat
+	kos-cc -o $@ src/main.o build/sdrom.o $(LIBS)
 
 dcsplat-sd.bin: dcsplat-sd.elf
 	$(KOS_OBJCOPY) -O binary $< $@
@@ -109,7 +111,7 @@ rm-elf:
 	-rm -f $(TARGET)
 
 $(TARGET): $(OBJS)
-	kos-cc -o $(TARGET) $(OBJS) -lkosfat
+	kos-cc -o $(TARGET) $(OBJS) $(LIBS)
 
 run: $(TARGET)
 	$(FLYCAST) $(CURDIR)/$(TARGET)
