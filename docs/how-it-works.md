@@ -12,14 +12,14 @@
 
 ## Per frame, on the SH-4: `src/main.c`
 
-The projection, screen centre and camera orbit are composed once per frame in the SH-4's back bank of registers (XMTRX), with [SH4ZAM](https://github.com/gyrovorbis/sh4zam), and stay there for the splats and the polygons. Then for each splat:
+The projection, screen centre and camera orbit are composed once per frame in the SH-4's back bank of registers (XMTRX), with [SH4ZAM](https://github.com/gyrovorbis/sh4zam), and stay there for the splats and the polygons. By default the CPU then bucket-sorts the splats by depth, one `fipr` each, and draws them far to near. For each splat:
 
 1. Transform the centre with one `ftrv`, divide by depth to get its screen position, and skip it if it's behind the camera or off screen.
 2. Take M's three columns through the same matrix (three more `ftrv`), subtract the screen position times each one's depth, which leaves the perspective Jacobian's result, and sum the result into the 2D screen covariance (EWA splatting), plus a small low-pass term.
-3. Take the 2×2 eigen-decomposition in closed form to get the ellipse's axes. Square roots are `x · fsrra(x)`.
+3. Take the 2×2 covariance's Cholesky factor to get the parallelogram's two half-axes. The Gaussian texture is round, so any factor of the covariance draws the same ellipse, and this one needs no eigenvectors. Square roots are `x · fsrra(x)`.
 4. Emit one sprite: a parallelogram 2.0σ in each direction, textured with a Gaussian falloff and tinted with the splat's colour and opacity, and send it to the Tile Accelerator through the store queues.
 
-The PowerVR does the rest, including all the sorting.
+The PowerVR does the rest, including all the sorting if you switch to autosort (hold Start).
 
 ## On top of the splats
 
@@ -29,11 +29,11 @@ The PowerVR does the rest, including all the sorting.
   |---|---|
   | Baked | The captured colours, unchanged |
   | Fog headlamp | The PowerVR's table fog, at no CPU cost |
-  | Point glow | Additive glow from the light, in the offset colour |
+  | Point glow | Additive glow from the light, added to each splat's colour |
   | Diffuse | The scene dimmed, then each splat lit by its normal and distance from the light |
   | Diffuse + fog | Both together |
 
-  Diffuse lighting depends only on the light, so it's cached and a quarter of the splats are relit each frame. That cut its cost from +9 ms to about +2.7 ms.
+  Diffuse lighting and point glow depend only on the light, so they're cached and a quarter of the splats are relit each frame. That cut diffuse's cost from +9 ms to about +2.7 ms.
 - **Display case:** about 170 small glass polygons with a Fresnel-style edge fade and metal edges, all in the translucent list so they sort against the splats.
 - **Plinth:** a chamfered octagonal prism of procedural marble, using the PowerVR2's **hardware bump mapping**. A bump pass encodes the light direction per vertex in the offset colour, then a colour pass multiplies the marble on top.
 - **Plaques:** two raised brass plaques, front and back, engraved with the scene's title. Their texture and bump map are generated at scene load.
