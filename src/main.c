@@ -62,10 +62,12 @@ static void diag_add(const char *msg) {
 #ifdef DCSPLAT_PRIM_EMIT
 static uint32_t prim_block[8] __attribute__((aligned(32)));
 #define DR_TARGET() ((void *)prim_block)
-#define DR_COMMIT(p) ((void)(p), pvr_prim(prim_block, 32))
+#define DR_COMMIT(p) pvr_prim((p), 32)
+#define DR_NEXT(p) (p)
 #else
 #define DR_TARGET() pvr_dr_target()
 #define DR_COMMIT(p) pvr_dr_commit(p)
+#define DR_NEXT(p) ((p) + 32)            /* the other store queue: the TA takes any address in 8 MB */
 #endif
 #define TA_SUBMIT(p) shz_sq_memcpy32(SQ_MASK_DEST(PVR_TA_INPUT), (p), sizeof(*(p)))
 
@@ -78,6 +80,13 @@ static int lowres;
    640x480 and exactly one at 320x240. A character cell is 6x8 font pixels. */
 #define HUD_P 2.0f
 #define HUD_ADVANCE (6.0f * HUD_P)
+/* 24-bit colour, except in the diagnostic builds: KOS's framebuffer console
+   is 16-bit, and the self-test's setups are sized for 16-bit frames. */
+#if defined(DCSPLAT_DIAG) || defined(DCSPLAT_PVRTEST)
+#define FB_FORMAT PM_RGB565
+#else
+#define FB_FORMAT PM_RGB888P
+#endif
 #define SCREEN_W (640.0f * res_scale)
 #define SCREEN_H (480.0f * res_scale)
 #define VIRT_W 640.0f
@@ -171,9 +180,8 @@ _Static_assert(sizeof(splat_t) == 64, "splat_t must match the .gsp layout");
 static splat_t *splats;
 static int splat_total;
 
-/* Sprite headers: plain, with table fog, and with the offset ("specular")
-   colour enabled for the additive glow mode. */
-static pvr_sprite_hdr_t hdr_plain, hdr_fog, hdr_spec;
+/* Sprite headers: plain, and with table fog. */
+static pvr_sprite_hdr_t hdr_plain, hdr_fog;
 static pvr_poly_hdr_t hud_hdr, case_op_hdr, case_tr_hdr, plinth_bump_hdr, plinth_col_hdr;
 static pvr_ptr_t marble_tex, marble_bump;
 static pvr_poly_hdr_t plaque_bump_hdr, plaque_col_hdr;
@@ -189,7 +197,9 @@ static pvr_ptr_t gauss_tex;
 /* Camera (orbit around a target). */
 static float cam_az = 0.6f, cam_el = 0.3f, cam_dist = 10.0f;
 static float cam_ty = 1.3f;
-#define focal (554.0f * res_scale)       /* 60 degree vertical-ish FOV */
+#define focal (554.0f * res_scale)
+#define CAM_FOV 0.817613f                 /* vertical, radians: 2 atan(240 / 554) */
+#define NEAR_Z 0.3f
 
 /* Lighting experiments, cycled with Y. */
 enum { LIGHT_OFF, LIGHT_FOG, LIGHT_GLOW, LIGHT_DIFFUSE, LIGHT_DIFFUSE_FOG, LIGHT_MODES };
@@ -201,8 +211,8 @@ static const char *const light_names[LIGHT_MODES] = {
    (about 3 ms) done while the PowerVR draws the previous frame. */
 static int light_mode = LIGHT_DIFFUSE;
 static int music_variant;                 /* 0 = encoding A, 1 = B (see music_load) */
-static uint32_t *lit_cols;                /* cached diffuse colours, see update_lighting() */
-static int lit_phase, lit_valid;
+static uint32_t *lit_cols;                /* cached lit colours, see update_lighting() */
+static int lit_phase, lit_valid, lit_mode;
 /* Splat quad extent: 2.5 sigma (default) or 2.0 (about 35% less fill), as an
    A/B test for the PowerVR. The texture is built for 2.5 sigma, so the
    smaller quad samples its middle 80%. Hold X to switch. */
@@ -226,16 +236,9 @@ static void set_extent(float k) {
    square of the overlap in each tile, and thousands of overlapping splats
    took it from 13 ms to over 200 ms a frame (Flycast doesn't model this). */
 static int sort_mode = 1;
-typedef struct {
-    float sx, sy, iz, ax, ay, bx, by;
-    uint32_t col;
-} __attribute__((aligned(32))) sorted_splat_t;   /* one cache line */
-_Static_assert(sizeof(sorted_splat_t) == 32, "sorted_splat_t must fill one cache line");
 #define SORT_BUCKETS 4096
-#define SORT_AHEAD 3                      /* records to prefetch ahead, in sorted order */
-static sorted_splat_t *sort_recs;
-static float *sort_iz;
-static uint8_t *sort_glow;                /* glow_offset() levels, for the glow mode only */
+static shz_vec4_t *sort_pos;              /* positions alone, w = 1: two to a cache line */
+static shz_vec3_t sort_lo, sort_hi;       /* their bounds */
 static uint16_t *sort_keys, *sort_order;
 static float watermark_time;
 static shz_vec3_t light_pos;
@@ -439,8 +442,8 @@ static int by_name(const void *a, const void *b) {
 }
 
 static void find_scenes(void) {
-    static const char *const dirs[] = { "/sd/dcsplat", "/cd/scenes", "/rd" };
-    static const char *const names[] = { "SD", "CD", "RD" };
+    static const char *const dirs[] = { "/sd/dcsplat", "/pc", "/cd/scenes", "/rd" };
+    static const char *const names[] = { "SD", "PC", "CD", "RD" };
     for(size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]) && !scene_count; d++) {
         if(d == 0 && !sd_mounted)
             continue;
@@ -468,6 +471,7 @@ static int load_scene(int idx) {
         return -1;
     }
 
+    setvbuf(f, NULL, _IONBF, 0);          /* else it reads 1 KB at a time: 25 ms each from /pc */
     gsp_header_t hdr;
     if(fread(&hdr, sizeof(hdr), 1, f) != 1 || memcmp(hdr.magic, "DCGS", 4) || hdr.version != 4) {
         printf("bad scene file %s\n", path);
@@ -504,6 +508,13 @@ static int load_scene(int idx) {
     shz_memcpy(cam_default, hdr.camera, sizeof(cam_default));
     shz_memcpy(scene_title, hdr.title, sizeof(scene_title));
     lit_valid = 0;                        /* relight everything for the new scene */
+    sort_lo = sort_hi = splats[0].pos;
+    for(int i = 0; i < n; i++) {
+        const shz_vec3_t p = splats[i].pos;
+        sort_pos[i] = shz_vec4_init(p.x, p.y, p.z, 1.0f);
+        sort_lo = shz_vec3_minv(sort_lo, p);
+        sort_hi = shz_vec3_maxv(sort_hi, p);
+    }
 
     has_case = hdr.flags & 1;
     scene_lo = hdr.box_min;
@@ -969,9 +980,6 @@ static void setup_pvr(void) {
     pvr_sprite_compile(&hdr_plain, &scxt);
     scxt.gen.fog_type = PVR_FOG_TABLE;
     pvr_sprite_compile(&hdr_fog, &scxt);
-    scxt.gen.fog_type = PVR_FOG_DISABLE;
-    scxt.gen.specular = true;              /* adds the header's oargb to each pixel */
-    pvr_sprite_compile(&hdr_spec, &scxt);
 
     pvr_poly_cxt_t cxt;
 
@@ -1082,7 +1090,7 @@ static void set_resolution(int low) {
     if(low == lowres)
         return;
     pvr_shutdown();
-    vid_set_mode(low ? DM_320x240 : DM_640x480, PM_RGB565);
+    vid_set_mode(low ? DM_320x240 : DM_640x480, FB_FORMAT);
     lowres = low;
     res_scale = low ? 0.5f : 1.0f;
     note_event("RES %d", low ? 320 : 640);
@@ -1106,23 +1114,39 @@ static void apply_fog(void) {
 /* Splat rendering                                                           */
 /* ------------------------------------------------------------------------ */
 
+/* PVR_CMD_VERTEX and PVR_CMD_VERTEX_EOL, as the floats with the same bits */
+#define VERTEX_F     -0x1p65f
+#define VERTEX_EOL_F -0x1p97f
+
 static inline void emit_oc(float x, float y, float z, float u, float v,
-                           uint32_t col, uint32_t ocol, uint32_t flags) {
+                           float col, float ocol, float flags) {
     pvr_vertex_t *vt = DR_TARGET();
-    vt->flags = flags;
-    vt->x = x;
-    vt->y = y;
-    vt->z = z;
-    vt->u = u;
-    vt->v = v;
-    vt->argb = col;
-    vt->oargb = ocol;
+    register float fr2 asm("fr2") = flags;
+    register float fr3 asm("fr3") = x;
+    register float fr4 asm("fr4") = y;
+    register float fr5 asm("fr5") = z;
+    register float fr6 asm("fr6") = u;
+    register float fr7 asm("fr7") = v;
+    register float fr8 asm("fr8") = col;
+    register float fr9 asm("fr9") = ocol;
+    vt++;
+    asm(R"(
+        fschg
+        fmov.d  dr8, @-%[v]
+        fmov.d  dr6, @-%[v]
+        fmov.d  dr4, @-%[v]
+        fmov.d  dr2, @-%[v]
+        fschg
+    )"
+    : [v] "+&r" (vt)
+    : "f" (fr2), "f" (fr3), "f" (fr4), "f" (fr5),
+      "f" (fr6), "f" (fr7), "f" (fr8), "f" (fr9));
     DR_COMMIT(vt);
 }
 
 static inline void emit(float x, float y, float z, float u, float v,
-                        uint32_t col, uint32_t flags) {
-    emit_oc(x, y, z, u, v, col, 0, flags);
+                        uint32_t col, float flags) {
+    emit_oc(x, y, z, u, v, *(shz_alias_float_t *)&col, 0.0f, flags);
 }
 
 /* XMTRX holds world -> screen for the whole frame, shared by the splats and
@@ -1131,21 +1155,15 @@ static inline void emit(float x, float y, float z, float u, float v,
 static shz_vec3_t cam_eye;
 
 static void camera_setup(void) {
-    const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
-    /* focal length, screen centre and the pull back to the eye, looking down
-       -z, then the orbit about the target */
-    shz_xmtrx_init_upper_triangular(focal,
-                                    shz_vec2_init(0.0f, -focal),
-                                    shz_vec3_init(-cx, -cy, -1.0f),
-                                    shz_vec4_init(cx * cam_dist, cy * cam_dist, cam_dist, 1.0f));
-    shz_xmtrx_rotate_x(cam_el);
-    shz_xmtrx_rotate_y(-cam_az);
-    shz_xmtrx_translate(0.0f, -cam_ty, 0.0f);
-
     const shz_sincos_t el = shz_sincosf(cam_el), az = shz_sincosf(cam_az);
     cam_eye = shz_vec3_init(cam_dist * el.cos * az.sin,
                             cam_ty + cam_dist * el.sin,
                             cam_dist * el.cos * az.cos);
+
+    shz_xmtrx_init_screen(SCREEN_W, SCREEN_H);
+    shz_xmtrx_perspective(CAM_FOV, SCREEN_W / SCREEN_H, NEAR_Z);
+    shz_xmtrx_lookat(cam_eye, shz_vec3_init(0.0f, cam_ty, 0.0f), shz_vec3_init(0.0f, 1.0f, 0.0f));
+    shz_xmtrx_swap_rows(2, 3);              /* depth from w to z, where the vec3 transforms keep it */
 }
 
 /* A glowing dot (core + halo) where the light is. Uses XMTRX, so call it
@@ -1186,12 +1204,48 @@ static void draw_light_marker(void) {
     emit_round_sprite(hs, sx, sy, iz, r, 0xffffffe0);         /* core */
 }
 
-static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3, const uint8_t *glow, float light_iz);
-
-/* The glow mode's warm offset colour. */
-static inline uint32_t glow_offset(uint32_t g) {
-    return (g << 16) | ((g * 210 >> 8) << 8) | (g * 140 >> 8);
+/* Bucket sort the first n splats by depth alone, farthest first, into
+   sort_order. Returns how many to draw: those behind the camera, or not
+   scanned in yet, go in the last bucket and aren't counted. */
+static int order_splats(int n, int scan) {
+    static uint16_t count[SORT_BUCKETS] __attribute__((aligned(32)));
+    const shz_vec4_t *const pos = sort_pos;
+    uint16_t *const keys = sort_keys, *const order = sort_order;
+    const float top = clip_y;
+    const shz_vec4_t row = shz_xmtrx_read_row(2);
+    const shz_vec3_t a = shz_vec3_mul(row.xyz, sort_lo), b = shz_vec3_mul(row.xyz, sort_hi);
+    const shz_vec3_t lo = shz_vec3_minv(a, b), hi = shz_vec3_maxv(a, b);
+    const float zmin = shz_fmaxf(row.w + lo.x + lo.y + lo.z, 0.25f);
+    const float zmax = row.w + hi.x + hi.y + hi.z;
+    if(zmax <= zmin)
+        return 0;
+    /* key = (zmax - z) * scale + 0.5, as one dot product */
+    const float scale = shz_divf(SORT_BUCKETS - 2, zmax - zmin);
+    const shz_vec4_t to_key = shz_vec4_init(-row.x * scale, -row.y * scale, -row.z * scale,
+                                            (zmax - row.w) * scale + 0.5f);
+    int drawn = 0;
+    shz_memset8(count, 0, sizeof(count));
+    for(int i = 0; i < n; i++) {
+        SHZ_PREFETCH(&pos[i + 4]);
+        int k = (int)shz_vec4_dot(to_key, pos[i]);
+        if(k > SORT_BUCKETS - 2 || (scan && pos[i].y > top))
+            k = SORT_BUCKETS - 1;
+        else {
+            if(k < 0) k = 0;
+            drawn++;
+        }
+        keys[i] = (uint16_t)k;
+        count[k]++;
+    }
+    uint32_t sum = 0;
+    for(int k = 0; k < SORT_BUCKETS; k++) {
+        uint32_t c = count[k];
+        count[k] = (uint16_t)sum;
+        sum += c;
+    }
+    for(int i = 0; i < n; i++)
+        order[count[keys[i]]++] = (uint16_t)i;
+    return drawn;
 }
 
 static inline __attribute__((always_inline)) void render_splats_mode(const int mode, const int scan,
@@ -1200,32 +1254,41 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
     const float k = sigma_k * size_mul[size_mode];   /* quad half-size in sigmas */
     const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
     const float max_r = 220.0f * res_scale;          /* skip splats this big: fill-rate killers */
+    const float max_l = (max_r / k) * (max_r / k);   /* the same, as a variance */
     const pvr_sprite_hdr_t *hdr =
-        (mode == LIGHT_FOG || mode == LIGHT_DIFFUSE_FOG) ? &hdr_fog :
-        (mode == LIGHT_GLOW) ? &hdr_spec : &hdr_plain;
+        (mode == LIGHT_FOG || mode == LIGHT_DIFFUSE_FOG) ? &hdr_fog : &hdr_plain;
     const uint32_t *hsrc = (const uint32_t *)hdr;
-    const shz_vec3_t lp = light_pos;
-    const float lr2 = light_range2;
     const float band = scan_band, inv_band = shz_invf_fsrra(scan_band);
     const uint32_t h0 = hsrc[0], h1 = hsrc[1], h2 = hsrc[2], h3 = hsrc[3];
-    sorted_splat_t *const recs = sort_recs;
-    float *const izs = sort_iz;
-    uint8_t *const glows = sort_glow;
+    const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
     const uint32_t *const lit = lit_cols;
     int drawn = 0;
-    float izmin = 1e30f, izmax = 0.0f;
+    const int marker = mode != LIGHT_OFF && mode != LIGHT_FOG;
+    const int cached = marker;                       /* lit by update_lighting() */
+    /* the light marker's depth, to draw it in its place among the sorted splats
+       (so the model hides it when it passes behind); 0 for none */
+    float light_iz = presort && marker ? light_marker_iz() : 0.0f;
 
     pvr_list_begin(PVR_LIST_TR_POLY);
     if(presort && has_case && show_case)
         draw_glass(1);                               /* panes behind the object first */
 
+    char *sq = DR_TARGET();
     const splat_t *s = splats;
     const int limit = draw_count < detail_cap ? draw_count : detail_cap;
-    for(int i = 0; i < limit; i++, s++) {
-        SHZ_PREFETCH(s + 2);
-        SHZ_PREFETCH((const char *)(s + 2) + 32);
+    const int todo = presort ? order_splats(limit, scan) : limit;
+    const uint16_t *order = sort_order;
+    for(int o = 0; o < todo; o++, s++) {
+        int i = o;
+        const splat_t *next = s + 2;
+        if(presort) {
+            i = *order++;
+            s = &splats[i];
+            next = &splats[*order];
+        }
+        SHZ_PREFETCH(next);                          /* its second line further down: one fill at a time */
 
-        if(scan && s->pos.y > clip_y)
+        if(!presort && scan && s->pos.y > clip_y)
             continue;                                /* not scanned in yet */
         const shz_vec3_t p = shz_xmtrx_transform_point3(s->pos);
         if(p.z < 0.25f)
@@ -1234,7 +1297,9 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         const float iz = shz_invf_fsrra(p.z);
         const float sx = p.x * iz;
         const float sy = p.y * iz;
-        if(sx < -max_r || sx > SCREEN_W + max_r || sy < -max_r || sy > SCREEN_H + max_r)
+        const float dx = shz_fabsf(sx - cx), dy = shz_fabsf(sy - cy);
+        SHZ_PREFETCH((const char *)next + 32);
+        if(dx > cx + max_r || dy > cy + max_r)
             continue;
 
         /* Take the covariance factor's columns to screen space (w = 0 ignores
@@ -1247,55 +1312,41 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         const shz_vec3_t gx = shz_vec3_init(c0.x - sx * c0.z, c1.x - sx * c1.z, c2.x - sx * c2.z);
         const shz_vec3_t gy = shz_vec3_init(c0.y - sy * c0.z, c1.y - sy * c1.z, c2.y - sy * c2.z);
         const shz_vec2_t gxx_gxy = shz_vec3_dot2(gx, gx, gy);
+        if(presort && cached)
+            SHZ_PREFETCH(&lit[*order]);
         const float iz2 = iz * iz;
         /* plus the usual 0.3 px^2 low-pass so splats never vanish */
         const float A = shz_fmaf(iz2, gxx_gxy.x, 0.3f);
         const float B = iz2 * gxx_gxy.y;
         const float C = shz_fmaf(iz2, shz_vec3_magnitude_sqr(gy), 0.3f);
 
-        /* Eigen-decomposition of [[A B][B C]] */
-        const float mid = 0.5f * (A + C);
-        const float hd = 0.5f * (A - C);
-        const float r = shz_sqrtf_fsrra(hd * hd + B * B + 1e-12f);
-        const float l1 = mid + r;
-        const float l2 = shz_fmaxf(mid - r, 0.1f);
-
-        float r1 = k * shz_sqrtf_fsrra(l1);
-        if(r1 > max_r)
-            continue;
-        float r2 = k * shz_sqrtf_fsrra(l2);
-        if(r1 > splat_clamp_r) {                     /* shrink the biggest (self-test) */
-            r2 *= shz_divf_fsrra(splat_clamp_r, r1);
-            r1 = splat_clamp_r;
-        }
-
-        float vx = B, vy = l1 - A;
-        const float len2 = vx * vx + vy * vy;
-        if(len2 > 1e-12f) {
-            const float inv = shz_inv_sqrtf_fsrra(len2);
-            vx *= inv; vy *= inv;
-        }
-        else {
-            vx = 1.0f; vy = 0.0f;                    /* axis-aligned with A >= C */
-        }
-
-        float ax = vx * r1, ay = vy * r1;            /* major axis */
-        float bx = -vy * r2, by = vx * r2;           /* minor axis */
-
-        float ext_x = shz_fabsf(ax) + shz_fabsf(bx);
-        float ext_y = shz_fabsf(ay) + shz_fabsf(by);
-        if(sx + ext_x < 0.0f || sx - ext_x > SCREEN_W ||
-           sy + ext_y < 0.0f || sy - ext_y > SCREEN_H)
+        /* Skip it if Sigma2D's larger eigenvalue is over max_l */
+        if(A > max_l || (max_l - A) * (max_l - C) < B * B)
             continue;
 
-        uint32_t col = s->argb, glow = 0;
-        if(mode == LIGHT_GLOW) {
-            /* Additive warm glow in the offset colour: no normals, ~10 ops. */
-            const float d2 = shz_vec3_distance_sqr(lp, s->pos) + 1e-4f;
-            const float atten = lr2 * shz_invf_fsrra(lr2 + d2);   /* r^2 / (r^2 + d^2) */
-            glow = (int)(atten * atten * atten * 190.0f);
+        /* The texture is a round Gaussian, so the quad's half-axes a, b can be
+           any with a a^T + b b^T = k^2 Sigma2D, not only the ellipse's own.
+           Cholesky's need no eigenvectors, and leave b vertical. */
+        const float isa = shz_inv_sqrtf_fsrra(A);
+        const float l21 = B * isa;
+        float ax = k * A * isa, ay = k * l21;
+        float by = k * shz_sqrtf_fsrra(shz_fmaxf(C - l21 * l21, 0.1f));
+        if(splat_clamp_r < 1e9f) {                   /* shrink the biggest (self-test) */
+            const float hd = 0.5f * (A - C);
+            const float r1 = k * shz_sqrtf_fsrra(0.5f * (A + C) + shz_sqrtf_fsrra(hd * hd + B * B + 1e-12f));
+            if(r1 > splat_clamp_r) {
+                const float f = shz_divf_fsrra(splat_clamp_r, r1);
+                ax *= f; ay *= f; by *= f;
+            }
         }
-        if(mode == LIGHT_DIFFUSE || mode == LIGHT_DIFFUSE_FOG)
+
+        if(dx - ax > cx || dy - shz_fabsf(ay) - by > cy)
+            continue;
+        const float x0 = sx - ax, x1 = sx + ax;
+        const float ya = sy - by - ay, yb = sy - by + ay, yc = sy + by + ay;
+
+        uint32_t col = s->argb;
+        if(cached)
             col = lit[i];                            /* from update_lighting() */
         if(scan) {
             float below = clip_y - s->pos.y;
@@ -1309,51 +1360,41 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
             }
         }
 
-        if(presort) {                                /* keep it for the depth sort */
-            sorted_splat_t *r = &recs[drawn];
-            shz_dcache_alloc_line(r);
-            r->sx = sx; r->sy = sy; r->iz = iz;
-            r->ax = ax; r->ay = ay; r->bx = bx; r->by = by;
-            r->col = col;
-            izs[drawn] = iz;
-            if(mode == LIGHT_GLOW) glows[drawn] = glow;
-            drawn++;
-            if(iz < izmin) izmin = iz;
-            if(iz > izmax) izmax = iz;
-            continue;
+        if(light_iz > 0.0f && iz > light_iz) {       /* the first splat nearer than the light */
+            draw_light_marker();
+            light_iz = 0.0f;
         }
 
         /* One sprite per splat: a 32-byte header carrying the splat's colour,
            then the 64-byte parallelogram (A, B, C; D is implied). */
-        uint32_t *h = (uint32_t *)DR_TARGET();
+        uint32_t *h = (uint32_t *)sq;
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
-        h[4] = col; h[5] = mode == LIGHT_GLOW ? glow_offset(glow) : 0; h[6] = 0; h[7] = 0;
+        h[4] = col; h[5] = 0; h[6] = 0; h[7] = 0;
         DR_COMMIT(h);
+        sq = DR_NEXT(sq);
 
-        union { float f; uint32_t u; } *q = DR_TARGET();
+        union { float f; uint32_t u; } *q = (void *)sq;
         q[0].u = PVR_CMD_VERTEX_EOL;
-        q[1].f = sx - ax - bx; q[2].f = sy - ay - by; q[3].f = iz;   /* A: uv (0,0) */
-        q[4].f = sx + ax - bx; q[5].f = sy + ay - by; q[6].f = iz;   /* B: uv (1,0) */
-        q[7].f = sx + ax + bx;                                       /* C: uv (1,1) */
+        q[1].f = x0; q[2].f = ya; q[3].f = iz;       /* A: uv (0,0) */
+        q[4].f = x1; q[5].f = yb; q[6].f = iz;       /* B: uv (1,0) */
+        q[7].f = x1;                                 /* C: uv (1,1) */
         DR_COMMIT(q);
+        sq = DR_NEXT(sq);
 
-        q = DR_TARGET();
-        q[0].f = sy + ay + by; q[1].f = iz;
-        q[2].f = sx - ax + bx; q[3].f = sy - ay + by;                /* D: uv (0,1) */
+        q = (void *)sq;
+        q[0].f = yc; q[1].f = iz;
+        q[2].f = x0; q[3].f = ya + yc - yb;          /* D: uv (0,1) */
         q[4].u = 0;
         q[5].u = auv;                                                /* A uv (0,0) at 2.5 sigma */
         q[6].u = buv;                                                /* B uv (1,0) */
         q[7].u = cuv;                                                /* C uv (1,1) */
         DR_COMMIT(q);
+        sq = DR_NEXT(sq);
         drawn++;
     }
 
-    const int marker = mode != LIGHT_OFF && mode != LIGHT_FOG;
-    if(presort)
-        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3, mode == LIGHT_GLOW ? sort_glow : NULL,
-                       marker ? light_marker_iz() : 0.0f);
-    else if(marker)
-        draw_light_marker();                         /* autosort puts it in its place */
+    if(presort ? light_iz > 0.0f : marker)
+        draw_light_marker();                         /* nearer than every splat; autosort places it */
     if(has_case && show_case)
         draw_glass(presort ? 2 : 0);                 /* presort: the facing panes last */
     if(trans_state != TRANS_NONE)
@@ -1367,8 +1408,7 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
 /* Polygons: the glass display case and its plinth                          */
 /* ------------------------------------------------------------------------ */
 
-#define NEAR_Z 0.3f
-typedef struct { shz_vec3_t p; shz_vec2_t uv; uint32_t c, oc; } pv_t;
+typedef struct { shz_vec3_t p; uint32_t pad; shz_vec2_t uv; uint32_t c, oc; } __attribute__((aligned(8))) pv_t;
 
 static uint32_t lerp_argb(uint32_t a, uint32_t b, float t) {
     uint32_t out = 0;
@@ -1380,7 +1420,7 @@ static uint32_t lerp_argb(uint32_t a, uint32_t b, float t) {
 }
 
 static pv_t lerp_pv(const pv_t *a, const pv_t *b, float t) {
-    return (pv_t){ shz_vec3_lerp(a->p, b->p, t), shz_vec2_lerp(a->uv, b->uv, t),
+    return (pv_t){ shz_vec3_lerp(a->p, b->p, t), 0, shz_vec2_lerp(a->uv, b->uv, t),
                    lerp_argb(a->c, b->c, t), t < 0.5f ? a->oc : b->oc };
 }
 
@@ -1393,7 +1433,7 @@ static void draw_poly_ex(const shz_vec3_t *w, const shz_vec2_t *uv, const uint32
     pv_t src[12], in[12], out[16];
     int m = 0, nw = 0;
     for(int i = 0; i < n; i++)
-        src[i] = (pv_t){ w[i], uv ? uv[i] : shz_vec2_fill(0.0f), col[i], ocol ? ocol[i] : 0 };
+        src[i] = (pv_t){ w[i], 0, uv ? uv[i] : shz_vec2_fill(0.0f), col[i], ocol ? ocol[i] : 0 };
     /* world space: keep the part below the scan plane (transitions) */
     for(int i = 0; i < n; i++) {
         const pv_t *p = &src[i], *q = &src[(i + 1) % n];
@@ -1430,8 +1470,9 @@ static void draw_poly_ex(const shz_vec3_t *w, const shz_vec2_t *uv, const uint32
     for(int i = 0; i < k; i++) {
         const pv_t *v = &out[order[i]];
         const float iz = shz_invf_fsrra(v->p.z);
-        emit_oc(v->p.x * iz, v->p.y * iz, iz, v->uv.x, v->uv.y, v->c, v->oc,
-                i == k - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX);
+        emit_oc(v->p.x * iz, v->p.y * iz, iz, v->uv.x, v->uv.y,
+                *(const shz_alias_float_t *)&v->c, *(const shz_alias_float_t *)&v->oc,
+                i == k - 1 ? VERTEX_EOL_F : VERTEX_F);
     }
 }
 
@@ -1650,10 +1691,10 @@ static void draw_segment(shz_vec3_t a, shz_vec3_t b, uint32_t col, float hw) {
         return;
     const float s = hw * shz_inv_sqrtf_fsrra(len2);
     const float nx = -dy * s, ny = dx * s;
-    emit(sx[0] - nx, sy[0] - ny, iz[0], 0, 0, col, PVR_CMD_VERTEX);
-    emit(sx[0] + nx, sy[0] + ny, iz[0], 0, 0, col, PVR_CMD_VERTEX);
-    emit(sx[1] - nx, sy[1] - ny, iz[1], 0, 0, col, PVR_CMD_VERTEX);
-    emit(sx[1] + nx, sy[1] + ny, iz[1], 0, 0, col, PVR_CMD_VERTEX_EOL);
+    emit(sx[0] - nx, sy[0] - ny, iz[0], 0, 0, col, VERTEX_F);
+    emit(sx[0] + nx, sy[0] + ny, iz[0], 0, 0, col, VERTEX_F);
+    emit(sx[1] - nx, sy[1] - ny, iz[1], 0, 0, col, VERTEX_F);
+    emit(sx[1] + nx, sy[1] + ny, iz[1], 0, 0, col, VERTEX_EOL_F);
 }
 
 /* A line in pieces, for emulators that sort per triangle. */
@@ -1777,66 +1818,7 @@ static void draw_glass(int which) {
 
 /* Presort: counting sort on depth (1/z quantised over this frame's own range,
    far first), then stream the sprites to the Tile Accelerator in that order. */
-/* light_iz: the light marker's depth, to draw it in its place among the
-   splats (so the model hides it when it passes behind); 0 for none. */
-static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3, const uint8_t *glow, float light_iz) {
-    static uint32_t count[SORT_BUCKETS] __attribute__((aligned(32)));
-    const sorted_splat_t *const recs = sort_recs;
-    const float *const izs = sort_iz;
-    uint16_t *const keys = sort_keys, *const order = sort_order;
-    const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
-    if(n <= 0) {
-        if(light_iz > 0.0f)
-            draw_light_marker();
-        return;
-    }
-    float scale = shz_divf_fsrra(SORT_BUCKETS - 1, izmax - izmin + 1e-9f);
-    shz_memset8(count, 0, sizeof(count));
-    for(int i = 0; i < n; i++) {
-        int k = (int)((izs[i] - izmin) * scale);
-        if(k > SORT_BUCKETS - 1) k = SORT_BUCKETS - 1;
-        keys[i] = (uint16_t)k;
-        count[k]++;
-    }
-    uint32_t sum = 0;
-    for(int b = 0; b < SORT_BUCKETS; b++) {
-        uint32_t c = count[b];
-        count[b] = sum;
-        sum += c;
-    }
-    for(int i = 0; i < n; i++)
-        order[count[keys[i]]++] = (uint16_t)i;
-
-    for(int o = 0; o < n; o++) {
-        const int i = order[o];
-        const sorted_splat_t *r = &recs[i];
-        SHZ_PREFETCH(&recs[order[o + SORT_AHEAD]]);
-        if(light_iz > 0.0f && r->iz > light_iz) {   /* the first splat nearer than the light */
-            draw_light_marker();
-            light_iz = 0.0f;
-        }
-        uint32_t *h = (uint32_t *)DR_TARGET();
-        h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
-        h[4] = r->col; h[5] = glow ? glow_offset(glow[i]) : 0; h[6] = 0; h[7] = 0;
-        DR_COMMIT(h);
-        union { float f; uint32_t u; } *q = DR_TARGET();
-        q[0].u = PVR_CMD_VERTEX_EOL;
-        q[1].f = r->sx - r->ax - r->bx; q[2].f = r->sy - r->ay - r->by; q[3].f = r->iz;
-        q[4].f = r->sx + r->ax - r->bx; q[5].f = r->sy + r->ay - r->by; q[6].f = r->iz;
-        q[7].f = r->sx + r->ax + r->bx;
-        DR_COMMIT(q);
-        q = DR_TARGET();
-        q[0].f = r->sy + r->ay + r->by; q[1].f = r->iz;
-        q[2].f = r->sx - r->ax + r->bx; q[3].f = r->sy - r->ay + r->by;
-        q[4].u = 0; q[5].u = auv; q[6].u = buv; q[7].u = cuv;
-        DR_COMMIT(q);
-    }
-    if(light_iz > 0.0f)
-        draw_light_marker();                    /* nearer than every splat */
-}
-
-/* Diffuse lighting depends only on the light, not on the camera, and the light
+/* Diffuse lighting and glow depend only on the light, not on the camera, and the light
    moves slowly. So each splat's lit colour is cached and only every
    LIGHT_STRIDE-th splat (rotating) is recomputed per frame: a quarter of the
    cost, and no splat is more than 4 frames (67 ms) out of date. A scene or
@@ -1844,23 +1826,46 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
 #define LIGHT_STRIDE 4
 
 static void update_lighting(void) {
-    if(light_mode != LIGHT_DIFFUSE && light_mode != LIGHT_DIFFUSE_FOG) {
+    if(light_mode == LIGHT_OFF || light_mode == LIGHT_FOG) {
         lit_valid = 0;
         return;
     }
     int start = lit_phase, step = LIGHT_STRIDE;
-    if(!lit_valid) {
+    if(!lit_valid || lit_mode != light_mode) {
         start = 0;
         step = 1;
         lit_valid = 1;
+        lit_mode = light_mode;
     }
     lit_phase = (lit_phase + 1) % LIGHT_STRIDE;
 
     const shz_vec3_t lp = light_pos;
     const float lr2 = light_range2;
+    if(light_mode == LIGHT_GLOW) {
+        /* Additive warm glow, no normals. The splat texture is white, so adding
+           it to the colour looks the same as the PowerVR's offset colour, which
+           takes 16 more bytes a splat and can overflow the vertex buffer. */
+        for(int i = start; i < splat_total; i += step) {
+            const splat_t *s = &splats[i];
+            SHZ_PREFETCH(s + step);
+            const float d2 = shz_vec3_distance_sqr(lp, s->pos) + 1e-4f;
+            const float atten = lr2 * shz_invf_fsrra(lr2 + d2);   /* r^2 / (r^2 + d^2) */
+            const uint32_t k = (int)(atten * atten * atten * 190.0f);
+            const uint32_t col = s->argb;
+            uint32_t r = ((col >> 16) & 255) + k;
+            uint32_t g = ((col >> 8) & 255) + (k * 210 >> 8);
+            uint32_t b = (col & 255) + (k * 140 >> 8);
+            if(r > 255) r = 255;
+            if(g > 255) g = 255;
+            if(b > 255) b = 255;
+            lit_cols[i] = (col & 0xff000000) | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
     const float gain = LIGHT_GAIN * 256.0f;
     for(int i = start; i < splat_total; i += step) {
         const splat_t *s = &splats[i];
+        SHZ_PREFETCH(s + step);
         /* n is the splat's shortest axis scaled by flatness f, so round splats
            (f = 0) take the light evenly and flat ones by their facing.
            Two-sided, since splat normals have no sign. */
@@ -1871,6 +1876,7 @@ static void update_lighting(void) {
         const float atten = lr2 * shz_invf_fsrra(lr2 + d2);   /* r^2 / (r^2 + d^2) */
         const float f = shz_sqrtf_fsrra(shz_vec3_magnitude_sqr(n) + 1e-12f);
         const float ndl = shz_fabsf(ll_ln.y) * shz_inv_sqrtf_fsrra(d2);
+        SHZ_PREFETCH((const char *)(s + step) + 32);
         int kl = (int)((1.0f - f + ndl) * atten * gain);
         uint32_t col = s->argb;
         uint32_t kr = LIGHT_AMBIENT + kl;
@@ -1983,7 +1989,8 @@ static void render_loading(float p, float t) {
     pvr_list_begin(PVR_LIST_OP_POLY);
     TA_SUBMIT(&hud_hdr);
     hud_text_centred(256, load_title, 0xfff0f4f8);
-    snprintf(line, sizeof(line), "%s  %d%%", sd_mounted ? "READING SD CARD" : "LOADING", (int)(p * 100.0f));
+    snprintf(line, sizeof(line), "%s  %d%%", !strcmp(scene_source, "SD") ? "READING SD CARD" :
+             !strcmp(scene_source, "PC") ? "READING FROM PC" : "LOADING", (int)(p * 100.0f));
     hud_text_centred(278, line, 0xffb8a8f0);
     pvr_list_finish();
     if(PT_LIST_ON) { pvr_list_begin(PVR_LIST_PT_POLY); pvr_list_finish(); }
@@ -2099,10 +2106,10 @@ static const uint8_t *glyph_rows(char ch) {
 static void hud_quad(float x, float y, float w, float h, uint32_t col) {
     x *= res_scale; y *= res_scale; w *= res_scale; h *= res_scale;   /* laid out at 640x480 */
     const float z = 100.0f;                    /* in front of everything */
-    emit(x, y, z, 0, 0, col, PVR_CMD_VERTEX);
-    emit(x + w, y, z, 0, 0, col, PVR_CMD_VERTEX);
-    emit(x, y + h, z, 0, 0, col, PVR_CMD_VERTEX);
-    emit(x + w, y + h, z, 0, 0, col, PVR_CMD_VERTEX_EOL);
+    emit(x, y, z, 0, 0, col, VERTEX_F);
+    emit(x + w, y, z, 0, 0, col, VERTEX_F);
+    emit(x, y + h, z, 0, 0, col, VERTEX_F);
+    emit(x + w, y + h, z, 0, 0, col, VERTEX_EOL_F);
 }
 
 static void hud_text(float x, float y, const char *str, uint32_t col) {
@@ -2848,7 +2855,7 @@ static const uint16_t crash_font[] = {   /* 3x5, one octal digit per row */
     055655, 044447, 057755, 065555, 025552, 065644, 025563, 065655, 034216, 072222,
     055557, 055552, 055775, 055255, 055222, 071247,
     002020, 000002, 000700, 011244, 000007 };
-static uint16_t *crash_fb;
+static volatile uint16_t *crash_fb;
 static int crash_y, crash_scale = 3;      /* 3: 9x15 glyphs 12 px apart; 2: 6x10, 8 apart */
 static int crash_w = 640, crash_h = 480;  /* the displayed mode; at 320x240 all is halved */
 #define CRASH_GAP(n) ((n) * crash_w / 640)
@@ -2856,6 +2863,24 @@ static const char *crash_title = "DCSPLAT CRASHED - PLEASE PHOTOGRAPH";
 #ifdef DCSPLAT_PVRTEST
 static void pvrtest_table(void);
 #endif
+
+/* col is RGB565; a 24-bit frame is written in halves, as VRAM takes no bytes. */
+static void crash_pixel(int i, uint16_t col) {
+    if(vid_mode->pm != PM_RGB888P) {
+        crash_fb[i] = col;
+        return;
+    }
+    const uint32_t rgb = (col & 0xf800) << 8 | (col & 0x07e0) << 5 | (col & 0x001f) << 3;
+    volatile uint16_t *p = crash_fb + i * 3 / 2;
+    if(i & 1) {
+        p[0] = (p[0] & 0x00ff) | (rgb & 0xff) << 8;
+        p[1] = rgb >> 8;
+    }
+    else {
+        p[0] = rgb;
+        p[1] = (p[1] & 0xff00) | rgb >> 16;
+    }
+}
 
 static void crash_line(const char *str, uint16_t col) {
     const int s = crash_w == 640 ? crash_scale : crash_scale == 3 ? 2 : 1;
@@ -2873,7 +2898,7 @@ static void crash_line(const char *str, uint16_t col) {
                 if(g >> ((4 - r) * 3 + (2 - b)) & 1)
                     for(int yy = 0; yy < s; yy++)
                         for(int xx = 0; xx < s; xx++)
-                            crash_fb[(crash_y + r * s + yy) * crash_w + x + b * s + xx] = col;
+                            crash_pixel((crash_y + r * s + yy) * crash_w + x + b * s + xx, col);
     }
     crash_y += CRASH_GAP(crash_scale == 3 ? 24 : 14);
 }
@@ -2914,7 +2939,7 @@ static void crash_begin(const char *what) {
     crash_h = crash_w == 320 ? 240 : 480;
     crash_fb = (uint16_t *)(0xa5000000 | (PVR_GET(PVR_FB_ADDR) & 0x7fffff));
     for(int i = 0; i < crash_w * crash_h; i++)
-        crash_fb[i] = 0x3000;             /* dark red */
+        crash_pixel(i, 0x3000);           /* dark red */
     crash_y = CRASH_GAP(what ? 40 : 16);
     crash_line(crash_title, 0xffe0);
     crash_y += CRASH_GAP(8);
@@ -3123,7 +3148,7 @@ static void dump_front_buffer(const char *name) {
     const uint8_t *fb = (const uint8_t *)(0xa5000000u + off);
     printf("SHOT %s 640 480\n", name);
     char line[80];
-    int n = 640 * 480 * 2, k = 0;
+    int n = 640 * 480 * vid_pmode_bpp[vid_mode->pm], k = 0;
     for(int i = 0; i < n; i += 3) {
         uint32_t v = (uint32_t)fb[i] << 16 | (uint32_t)(i + 1 < n ? fb[i + 1] : 0) << 8 |
                      (uint32_t)(i + 2 < n ? fb[i + 2] : 0);
@@ -3236,7 +3261,7 @@ static void pvrtest_run(void) {
             if(pvrtest_cfgs[c].lowres != lowres) {
                 lowres = pvrtest_cfgs[c].lowres;
                 res_scale = lowres ? 0.5f : 1.0f;
-                vid_set_mode(lowres ? DM_320x240 : DM_640x480, PM_RGB565);
+                vid_set_mode(lowres ? DM_320x240 : DM_640x480, FB_FORMAT);
             }
             setup_pvr();
         }
@@ -3358,16 +3383,15 @@ int main(int argc, char **argv) {
     DIAG("allocating");
     splats = memalign(32, MAX_SPLATS * sizeof(splat_t));
     lit_cols = memalign(32, MAX_SPLATS * sizeof(uint32_t));
-    sort_recs = memalign(32, MAX_SPLATS * sizeof(sorted_splat_t));
+    sort_pos = memalign(32, MAX_SPLATS * sizeof(shz_vec4_t));
     sort_keys = malloc(MAX_SPLATS * sizeof(uint16_t));
-    sort_order = calloc(MAX_SPLATS + SORT_AHEAD, sizeof(uint16_t));
-    sort_iz = memalign(32, MAX_SPLATS * sizeof(float));
-    sort_glow = memalign(32, MAX_SPLATS);
+    sort_order = calloc(MAX_SPLATS + 1, sizeof(uint16_t));
     DIAG("setup_pvr");
+    if(FB_FORMAT != PM_RGB565)
+        vid_set_mode(DM_640x480, FB_FORMAT);
     setup_pvr();                            /* first, so problems can be shown on screen */
     DIAG("pvr ready, vram free %lu KB", (unsigned long)(pvr_mem_available() / 1024));
-    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order ||
-       !sort_iz || !sort_glow)
+    if(!splats || !lit_cols || !sort_pos || !sort_keys || !sort_order)
         fatal_screen("OUT OF MEMORY");
     DIAG("find_scenes");
 #ifndef DCSPLAT_SHOTS
