@@ -12,10 +12,10 @@
 
 ## Per frame, on the SH-4: `src/main.c`
 
-For each splat:
+The projection, screen centre and camera orbit are composed once per frame in the SH-4's back bank of registers (XMTRX), with [SH4ZAM](https://github.com/gyrovorbis/sh4zam), and stay there for the splats and the polygons. Then for each splat:
 
-1. Transform the centre to camera space with one `ftrv`, and skip it if it's behind the camera or off screen.
-2. Rotate M's three columns into camera space (three more `ftrv`), apply the perspective Jacobian, and sum the result into the 2D screen covariance (EWA splatting), plus a small low-pass term.
+1. Transform the centre with one `ftrv`, divide by depth to get its screen position, and skip it if it's behind the camera or off screen.
+2. Take M's three columns through the same matrix (three more `ftrv`), subtract the screen position times each one's depth, which leaves the perspective Jacobian's result, and sum the result into the 2D screen covariance (EWA splatting), plus a small low-pass term.
 3. Take the 2×2 eigen-decomposition in closed form to get the ellipse's axes. Square roots are `x · fsrra(x)`.
 4. Emit one sprite: a parallelogram 2.0σ in each direction, textured with a Gaussian falloff and tinted with the splat's colour and opacity, and send it to the Tile Accelerator through the store queues.
 

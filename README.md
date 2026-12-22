@@ -47,4 +47,4 @@ The splat captures are **not** included, and their licences are not MIT. `fetch_
 
 These are trained from the Mip-NeRF 360 and Deep Blending research datasets, and the original 3D Gaussian Splatting work is licensed for non-commercial use. The sneaker capture shows a brand logo. Check each source's terms before distributing anything built from them.
 
-Built on [KallistiOS](https://github.com/KallistiOS/KallistiOS) and tested in [Flycast](https://github.com/flyinghead/flycast) and on a PAL Dreamcast. Gaussian splatting comes from Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering* (SIGGRAPH 2023). The `.splat` format is from [antimatter15/splat](https://github.com/antimatter15/splat).
+Built on [KallistiOS](https://github.com/KallistiOS/KallistiOS), with the SH-4 maths done by [SH4ZAM](https://github.com/gyrovorbis/sh4zam), and tested in [Flycast](https://github.com/flyinghead/flycast) and on a PAL Dreamcast. Gaussian splatting comes from Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering* (SIGGRAPH 2023). The `.splat` format is from [antimatter15/splat](https://github.com/antimatter15/splat).

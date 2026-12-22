@@ -16,8 +16,7 @@
  */
 #include <kos.h>
 #include <dc/fmath.h>
-#include <dc/matrix.h>
-#include <math.h>
+#include <sh4zam/shz_sh4zam.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +43,7 @@ static int diag_n;
 static const char *diag_stage = "";
 static void diag_add(const char *msg) {
     if(diag_n == DIAG_LINES) {
-        memmove(diag_log[0], diag_log[1], sizeof(diag_log[0]) * (DIAG_LINES - 1));
+        shz_memmove(diag_log[0], diag_log[1], sizeof(diag_log[0]) * (DIAG_LINES - 1));
         diag_n--;
     }
     snprintf(diag_log[diag_n++], sizeof(diag_log[0]), "%.43s", msg);
@@ -68,6 +67,7 @@ static uint32_t prim_block[8] __attribute__((aligned(32)));
 #define DR_TARGET() pvr_dr_target()
 #define DR_COMMIT(p) pvr_dr_commit(p)
 #endif
+#define TA_SUBMIT(p) shz_sq_memcpy32(SQ_MASK_DEST(PVR_TA_INPUT), (p), sizeof(*(p)))
 
 /* Resolution: 640x480, or 320x240 (hold A) for a quarter of the pixels on
    the fill-rate-bound PowerVR. 3D projects at the real size (SCREEN_W/H,
@@ -159,13 +159,14 @@ static int pvrtest_ci;
 #define SCENE_BG RGB565_BG(0, 1, 1)                 /* near black */
 
 /* 64 bytes = two SH-4 cache lines. m[] holds the columns of M, where the
-   splat's covariance is Sigma = M M^T; the 4th float of each is 0 so a
-   column can go straight through ftrv as a direction. */
+   splat's covariance is Sigma = M M^T; the 4th floats together are the
+   lighting normal. */
 typedef struct {
-    float px, py, pz;
+    shz_vec3_t pos;
     uint32_t argb;
-    float m[3][4];
+    shz_vec4_t m[3];
 } __attribute__((aligned(32))) splat_t;
+_Static_assert(sizeof(splat_t) == 64, "splat_t must match the .gsp layout");
 
 static splat_t *splats;
 static int splat_total;
@@ -227,13 +228,17 @@ static void set_extent(float k) {
 static int sort_mode = 1;
 typedef struct {
     float sx, sy, iz, ax, ay, bx, by;
-    uint32_t col, spec;
-} sorted_splat_t;                         /* 36 bytes */
+    uint32_t col;
+} __attribute__((aligned(32))) sorted_splat_t;   /* one cache line */
+_Static_assert(sizeof(sorted_splat_t) == 32, "sorted_splat_t must fill one cache line");
 #define SORT_BUCKETS 4096
+#define SORT_AHEAD 3                      /* records to prefetch ahead, in sorted order */
 static sorted_splat_t *sort_recs;
+static float *sort_iz;
+static uint8_t *sort_glow;                /* glow_offset() levels, for the glow mode only */
 static uint16_t *sort_keys, *sort_order;
 static float watermark_time;
-static float light_pos[3];
+static shz_vec3_t light_pos;
 static float light_range2;                /* attenuation: range^2 / (range^2 + d^2) */
 #define LIGHT_AMBIENT 44                  /* /256: how dark the scene goes when lit */
 #define LIGHT_GAIN 2.6f
@@ -273,7 +278,7 @@ typedef struct {
     uint32_t version;                     /* 4 */
     uint32_t count;
     float camera[4];                      /* az, el, dist, target height */
-    float box_min[3], box_max[3];         /* bounds of the subject */
+    shz_vec3_t box_min, box_max;          /* bounds of the subject */
     uint32_t flags;                       /* bit 0: glass display case */
     char title[40];
 } gsp_header_t;                           /* 96 bytes */
@@ -376,13 +381,13 @@ static char scene_title[40];
 static float cam_default[4];
 
 /* Glass display case (object scenes): case box, plinth below it. */
-static float case_lo[3], case_hi[3], plinth_lo[3], plinth_hi[3];
+static shz_vec3_t case_lo, case_hi, plinth_lo, plinth_hi;
 static float case_radius;                 /* target to farthest case corner */
 static int has_case, show_case = 1;
 /* Brass plaque on the plinth face that points at the starting camera:
    corners in uv order (0,0) (1,0) (1,1) (0,1), its normal and "right". */
-static float plaque_pts[2][4][3], plaque_n[2][3], plaque_right[2][3];
-static float plaque_back[2][4][3];        /* the same corners, on the stone's surface */
+static shz_vec3_t plaque_pts[2][4], plaque_n[2], plaque_right[2];
+static shz_vec3_t plaque_back[2][4];         /* the same corners, on the stone's surface */
 static float plinth_chamfer;              /* 45-degree bevel on the plinth's edges */
 
 /* Scan-line transition: everything above clip_y is hidden. The old scene
@@ -392,7 +397,7 @@ enum { TRANS_NONE, TRANS_OUT, TRANS_IN };
 static int trans_state, trans_step;
 static float trans_t, trans_out_s, trans_in_s;
 static float clip_y = 1e30f, scan_band = 1.0f;
-static float scene_lo[3], scene_hi[3];    /* subject bounds from the header */
+static shz_vec3_t scene_lo, scene_hi;     /* subject bounds from the header */
 static void make_plaque(const char *title);
 
 /* Scenes on an SD card in the serial-port adapter, in /dcsplat on its first
@@ -473,7 +478,7 @@ static int load_scene(int idx) {
     int n = (int)hdr.count;
     if(n > MAX_SPLATS)
         n = MAX_SPLATS;
-    memcpy(load_title, hdr.title, sizeof(load_title));
+    shz_memcpy(load_title, hdr.title, sizeof(load_title));
     load_title[sizeof(load_title) - 1] = 0;
     load_start_ms = timer_ms_gettime64();
     /* In pieces, keeping the music fed and the watchdog quiet, and showing
@@ -496,68 +501,64 @@ static int load_scene(int idx) {
     if(n > DRAW_CAP) n = DRAW_CAP;
     splat_total = n;
     draw_count = n;
-    memcpy(cam_default, hdr.camera, sizeof(cam_default));
-    memcpy(scene_title, hdr.title, sizeof(scene_title));
+    shz_memcpy(cam_default, hdr.camera, sizeof(cam_default));
+    shz_memcpy(scene_title, hdr.title, sizeof(scene_title));
     lit_valid = 0;                        /* relight everything for the new scene */
 
     has_case = hdr.flags & 1;
-    memcpy(scene_lo, hdr.box_min, sizeof(scene_lo));
-    memcpy(scene_hi, hdr.box_max, sizeof(scene_hi));
-    float ext = 0.0f;
-    for(int a = 0; a < 3; a++)
-        if(hdr.box_max[a] - hdr.box_min[a] > ext) ext = hdr.box_max[a] - hdr.box_min[a];
-    case_radius = 0.0f;
-    for(int a = 0; a < 3; a++) {
-        float m = (a == 1) ? 0.0f : 0.03f * ext;          /* the case sits on the plinth */
-        case_lo[a] = hdr.box_min[a] - m;
-        case_hi[a] = hdr.box_max[a] + (a == 1 ? 0.03f * ext : m);
-        plinth_lo[a] = case_lo[a] - 0.05f * ext;
-        plinth_hi[a] = case_hi[a] + 0.05f * ext;
-        float c = (a == 1) ? hdr.camera[3] : 0.0f;          /* orbit target */
-        float far = fmaxf(fabsf(case_lo[a] - c), fabsf(case_hi[a] - c));
-        case_radius += far * far;
-    }
-    case_radius = sqrtf(case_radius);
-    plinth_hi[1] = case_lo[1];
-    plinth_lo[1] = case_lo[1] - 0.22f * ext;
+    scene_lo = hdr.box_min;
+    scene_hi = hdr.box_max;
+    const float ext = shz_fmaxf(shz_vec3_max(shz_vec3_sub(scene_hi, scene_lo)), 0.0f);
+    const float margin = 0.03f * ext;
+    const shz_vec3_t rim = shz_vec3_fill(0.05f * ext);
+    /* the case sits on the plinth: no margin below */
+    case_lo = shz_vec3_sub(scene_lo, shz_vec3_init(margin, 0.0f, margin));
+    case_hi = shz_vec3_add(scene_hi, shz_vec3_fill(margin));
+    plinth_lo = shz_vec3_sub(case_lo, rim);
+    plinth_hi = shz_vec3_add(case_hi, rim);
+    const shz_vec3_t target = shz_vec3_init(0.0f, hdr.camera[3], 0.0f);
+    case_radius = shz_vec3_magnitude(shz_vec3_maxv(shz_vec3_abs(shz_vec3_sub(case_lo, target)),
+                                                   shz_vec3_abs(shz_vec3_sub(case_hi, target))));
+    plinth_hi.y = case_lo.y;
+    plinth_lo.y = case_lo.y - 0.22f * ext;
 
-    plinth_chamfer = 0.12f * (plinth_hi[1] - plinth_lo[1]);
+    plinth_chamfer = 0.12f * (plinth_hi.y - plinth_lo.y);
 
     /* Plaques: on the side face most facing the starting camera and on the
        one opposite, 8:1 like their texture, centred on the flat (unbevelled)
        part of the face and standing just proud of the stone. */
+    const shz_sincos_t view_az = shz_sincosf(hdr.camera[0]);
+    static const shz_vec3_t sides[4] = {
+        {{{-1, 0, 0}}}, {{{1, 0, 0}}}, {{{0, 0, -1}}}, {{{0, 0, 1}}}
+    };
+    int best = 0;
+    for(int i = 1; i < 4; i++)
+        if(sides[i].x * view_az.sin + sides[i].z * view_az.cos >
+           sides[best].x * view_az.sin + sides[best].z * view_az.cos)
+            best = i;
+    const shz_vec3_t size = shz_vec3_sub(plinth_hi, plinth_lo);
+    const float face_w = (sides[best].x != 0.0f ? size.z : size.x) - 2.0f * plinth_chamfer;
+    const float face_h = size.y - plinth_chamfer;
+    float pw = 0.62f * face_w, ph = pw * 0.125f;
+    if(ph > 0.55f * face_h) { ph = 0.55f * face_h; pw = ph * 8.0f; }
+    /* the plate stands proud of the stone by `thick` */
+    const float thick = 0.015f * ext;
+    shz_vec3_t middle = shz_vec3_lerp(plinth_lo, plinth_hi, 0.5f);
+    middle.y = plinth_lo.y + 0.5f * face_h;
+    const shz_vec3_t reach = shz_vec3_init(0.5f * size.x + thick, 0.0f, 0.5f * size.z + thick);
     for(int side = 0; side < 2; side++) {
-        static const float sides[4][3] = { {-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1} };
-        float dx = sinf(hdr.camera[0]), dz = cosf(hdr.camera[0]);
-        int best = 0;
-        for(int i = 1; i < 4; i++)
-            if(sides[i][0] * dx + sides[i][2] * dz > sides[best][0] * dx + sides[best][2] * dz)
-                best = i;
-        float n[3] = { sides[best][0], 0.0f, sides[best][2] };
-        if(side) { n[0] = -n[0]; n[2] = -n[2]; }
-        float face_w = ((n[0] != 0.0f) ? plinth_hi[2] - plinth_lo[2] : plinth_hi[0] - plinth_lo[0])
-                     - 2.0f * plinth_chamfer;
-        float face_h = plinth_hi[1] - plinth_lo[1] - plinth_chamfer;
-        float pw = 0.62f * face_w, ph = pw / 8.0f;
-        if(ph > 0.55f * face_h) { ph = 0.55f * face_h; pw = ph * 8.0f; }
-        float cxp = 0.5f * (plinth_lo[0] + plinth_hi[0]), czp = 0.5f * (plinth_lo[2] + plinth_hi[2]);
-        float hx = 0.5f * (plinth_hi[0] - plinth_lo[0]), hz = 0.5f * (plinth_hi[2] - plinth_lo[2]);
-        /* the plate stands proud of the stone by `thick` */
-        const float thick = 0.015f * ext;
-        float centre[3] = { cxp + n[0] * (hx + thick),
-                            plinth_lo[1] + 0.5f * face_h,
-                            czp + n[2] * (hz + thick) };
-        float *pn = plaque_n[side], *pr = plaque_right[side];
-        pn[0] = n[0]; pn[1] = 0.0f; pn[2] = n[2];
-        pr[0] = n[2]; pr[1] = 0.0f; pr[2] = -n[0];       /* (-n) x up: reads left to right */
-        static const float su[4] = { -1, 1, 1, -1 }, sv[4] = { 1, 1, -1, -1 };
-        for(int k = 0; k < 4; k++)
-            for(int a = 0; a < 3; a++)
-                plaque_pts[side][k][a] = centre[a] + pr[a] * su[k] * 0.5f * pw
-                                       + (a == 1 ? sv[k] * 0.5f * ph : 0.0f);
-        for(int k = 0; k < 4; k++)
-            for(int a = 0; a < 3; a++)
-                plaque_back[side][k][a] = plaque_pts[side][k][a] - n[a] * thick;
+        const shz_vec3_t n = side ? shz_vec3_neg(sides[best]) : sides[best];
+        const shz_vec3_t right = shz_vec3_init(n.z, 0.0f, -n.x);   /* (-n) x up: reads left to right */
+        const shz_vec3_t centre = shz_vec3_add(middle, shz_vec3_mul(n, reach));
+        plaque_n[side] = n;
+        plaque_right[side] = right;
+        static const float su[4] = { -0.5f, 0.5f, 0.5f, -0.5f }, sv[4] = { 0.5f, 0.5f, -0.5f, -0.5f };
+        for(int k = 0; k < 4; k++) {
+            shz_vec3_t p = shz_vec3_add(centre, shz_vec3_scale(right, su[k] * pw));
+            p.y += sv[k] * ph;
+            plaque_pts[side][k] = p;
+            plaque_back[side][k] = shz_vec3_sub(p, shz_vec3_scale(n, thick));
+        }
     }
     if(has_case)
         make_plaque(scene_title);
@@ -626,12 +627,12 @@ static void transition_update(float dt) {
         }
     }
     int cased = has_case && show_case;
-    float lo = cased ? plinth_lo[1] : scene_lo[1];
-    float hi = cased ? case_hi[1] : scene_hi[1];
+    float lo = cased ? plinth_lo.y : scene_lo.y;
+    float hi = cased ? case_hi.y : scene_hi.y;
     float m = 0.03f * (hi - lo);
     lo -= m; hi += m;
     float e = smooth(trans_t);
-    clip_y = (trans_state == TRANS_OUT) ? hi + (lo - hi) * e : lo + (hi - lo) * e;
+    clip_y = (trans_state == TRANS_OUT) ? shz_lerpf(hi, lo, e) : shz_lerpf(lo, hi, e);
     scan_band = 0.07f * (hi - lo);
 }
 
@@ -656,14 +657,14 @@ static void gauss_upload(void) {
     /* Falloff to sigma_k sigma at the quad edge, rescaled so the edge reaches
        0 exactly and the quad's outline never shows. */
     const float g = -0.5f * sigma_k * sigma_k;
-    const float edge = expf(g);
+    const float edge = shz_expf(g);
+    const float norm = shz_invf_fsrra(1.0f - edge), step = 2.0f / TS;
 
     for(int y = 0; y < TS; y++) {
         for(int x = 0; x < TS; x++) {
-            float u = ((x + 0.5f) / TS) * 2.0f - 1.0f;
-            float v = ((y + 0.5f) / TS) * 2.0f - 1.0f;
-            float a = (expf(g * (u * u + v * v)) - edge) / (1.0f - edge);
-            if(a < 0.0f) a = 0.0f;
+            float u = (x + 0.5f) * step - 1.0f;
+            float v = (y + 0.5f) * step - 1.0f;
+            float a = shz_fmaxf((shz_expf(g * (u * u + v * v)) - edge) * norm, 0.0f);
             int a4 = (int)(a * 15.0f + 0.5f);
             pix[y * TS + x] = (uint16_t)((a4 << 12) | 0x0fff);
         }
@@ -689,18 +690,19 @@ static uint32_t hash3(int x, int y, int o) {
     return h ^ (h >> 16);
 }
 
-/* Value noise on a lattice of `cells` per texture width, wrapped so the
-   texture tiles without seams. */
+/* Value noise on a lattice of `cells` (a power of two) per texture width,
+   wrapped so the texture tiles without seams. */
 static float vnoise(float u, float v, int cells, int o) {
     float x = u * cells, y = v * cells;
     int ix = (int)x, iy = (int)y;
     float fx = x - ix, fy = y - iy;
-    fx = fx * fx * (3.0f - 2.0f * fx);
-    fy = fy * fy * (3.0f - 2.0f * fy);
-    int x0 = ix % cells, x1 = (ix + 1) % cells, y0 = iy % cells, y1 = (iy + 1) % cells;
+    fx = shz_smoothstepf(fx, 0.0f, 1.0f);
+    fy = shz_smoothstepf(fy, 0.0f, 1.0f);
+    const int wrap = cells - 1;
+    int x0 = ix & wrap, x1 = (ix + 1) & wrap, y0 = iy & wrap, y1 = (iy + 1) & wrap;
     float a = (hash3(x0, y0, o) & 0xffff) / 65535.0f, b = (hash3(x1, y0, o) & 0xffff) / 65535.0f;
     float c = (hash3(x0, y1, o) & 0xffff) / 65535.0f, d = (hash3(x1, y1, o) & 0xffff) / 65535.0f;
-    return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
+    return shz_lerpf(shz_lerpf(a, b, fx), shz_lerpf(c, d, fx), fy);
 }
 
 static float fbm(float u, float v, int cells, int octaves, int seed) {
@@ -709,7 +711,17 @@ static float fbm(float u, float v, int cells, int octaves, int seed) {
         sum += amp * vnoise(u, v, cells, seed + o);
         norm += amp;
     }
-    return sum / norm;
+    return shz_divf_fsrra(sum, norm);
+}
+
+/* Height slope -> normal -> PowerVR bump texel: high byte elevation S
+   (0..pi/2), low byte rotation R (0..2pi), in the texture's (u, v) frame. */
+static uint16_t bump_texel(float dx, float dy) {
+    const shz_vec3_t n = shz_vec3_normalize(shz_vec3_init(-dx, -dy, 1.0f));
+    float rang = shz_atan2f(n.y, n.x);
+    if(rang < 0.0f) rang += SHZ_F_TAU;
+    int S = (int)(shz_asinf(n.z) * (255.0f / SHZ_F_PI_2)), R = (int)(rang * (255.0f / SHZ_F_TAU));
+    return (uint16_t)((S << 8) | (R & 255));
 }
 
 static void make_marble_textures(void) {
@@ -722,22 +734,18 @@ static void make_marble_textures(void) {
             float u = (float)x / MARBLE, v = (float)y / MARBLE;
             /* diagonal veins, warped by turbulence; integer frequencies keep it seamless */
             float turb = fbm(u, v, 4, 5, 1);
-            float t = sinf(2.0f * F_PI * (u + 2.0f * v + 1.6f * turb));
-            float vein = 1.0f - fabsf(t);
-            vein = vein * vein * vein * vein * vein * vein;
-            vein *= vein;                                  /* thin veins */
+            float t = shz_sinf(SHZ_F_TAU * (u + 2.0f * v + 1.6f * turb));
+            float vein = shz_powif(1.0f - shz_fabsf(t), 12);   /* thin veins */
             float cloud = fbm(u, v, 8, 4, 7);
             float r = 0.86f + 0.10f * cloud, g = 0.84f + 0.10f * cloud, b = 0.80f + 0.10f * cloud;
             float k = 0.50f * vein;
-            r += (0.30f - r) * k; g += (0.35f - g) * k; b += (0.34f - b) * k;
+            r = shz_lerpf(r, 0.30f, k); g = shz_lerpf(g, 0.35f, k); b = shz_lerpf(b, 0.34f, k);
             col[y * MARBLE + x] = (uint16_t)(((int)(r * 31.0f) << 11) | ((int)(g * 63.0f) << 5) | (int)(b * 31.0f));
             /* veins sit slightly below the polished surface; fine grain on top */
             h[y * MARBLE + x] = -0.30f * vein + 0.12f * fbm(u, v, 32, 3, 13);
         }
     }
 
-    /* Height -> normal -> PowerVR bump texel: high byte elevation S (0..pi/2),
-       low byte rotation R (0..2pi), both in the texture's (u, v) frame. */
     const float strength = 6.0f;
     for(int y = 0; y < MARBLE; y++) {
         for(int x = 0; x < MARBLE; x++) {
@@ -745,14 +753,7 @@ static void make_marble_textures(void) {
             int yu = (y + MARBLE - 1) % MARBLE, yd = (y + 1) % MARBLE;
             float dx = (h[y * MARBLE + xr] - h[y * MARBLE + xl]) * 0.5f * strength;
             float dy = (h[yd * MARBLE + x] - h[yu * MARBLE + x]) * 0.5f * strength;
-            float nx = -dx, ny = -dy, nz = 1.0f;
-            float inv = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
-            nx *= inv; ny *= inv; nz *= inv;
-            float sang = asinf(nz) / (0.5f * F_PI);
-            float rang = atan2f(ny, nx);
-            if(rang < 0.0f) rang += 2.0f * F_PI;
-            int S = (int)(sang * 255.0f), R = (int)(rang / (2.0f * F_PI) * 255.0f);
-            bump[y * MARBLE + x] = (uint16_t)((S << 8) | (R & 255));
+            bump[y * MARBLE + x] = bump_texel(dx, dy);
         }
     }
 
@@ -842,7 +843,7 @@ static void make_plaque(const char *title) {
                     }
                 tmp[y * W + x] = sum / 9.0f;
             }
-        memcpy(mask, tmp, W * H * sizeof(float));
+        shz_memcpy(mask, tmp, W * H * sizeof(float));
     }
 
     for(int y = 0; y < H; y++) {
@@ -861,8 +862,7 @@ static void make_plaque(const char *title) {
                          + 0.03f * ((hash3(x >> 3, y, 98) & 255) / 255.0f);
             float r = 0.90f * streak, g = 0.70f * streak, b = 0.28f * streak;
             float k = 0.75f * m + 0.5f * groove;
-            r += (0.40f - r) * k; g += (0.28f - g) * k; b += (0.09f - b) * k;
-            if(r > 1.0f) r = 1.0f;
+            r = shz_fminf(shz_lerpf(r, 0.40f, k), 1.0f); g = shz_lerpf(g, 0.28f, k); b = shz_lerpf(b, 0.09f, k);
             col[y * W + x] = (uint16_t)(((int)(r * 31.0f) << 11) | ((int)(g * 63.0f) << 5) | (int)(b * 31.0f));
         }
     }
@@ -874,13 +874,7 @@ static void make_plaque(const char *title) {
             int yu = y > 0 ? y - 1 : y, yd = y < H - 1 ? y + 1 : y;
             float dx = (h[y * W + xr] - h[y * W + xl]) * 0.5f * strength;
             float dy = (h[yd * W + x] - h[yu * W + x]) * 0.5f * strength;
-            float nx = -dx, ny = -dy, nz = 1.0f;
-            float inv = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
-            nx *= inv; ny *= inv; nz *= inv;
-            float rang = atan2f(ny, nx);
-            if(rang < 0.0f) rang += 2.0f * F_PI;
-            int S = (int)(asinf(nz) / (0.5f * F_PI) * 255.0f), R = (int)(rang / (2.0f * F_PI) * 255.0f);
-            bump[y * W + x] = (uint16_t)((S << 8) | (R & 255));
+            bump[y * W + x] = bump_texel(dx, dy);
         }
     }
 
@@ -1044,9 +1038,7 @@ static void setup_pvr(void) {
         for(int y = 0; y < 64; y++)
             for(int x = 0; x < 64; x++) {
                 float u = (x + 0.5f) / 32.0f - 1.0f, v = (y + 0.5f) / 32.0f - 1.0f;
-                float a = (1.0f - sqrtf(u * u + v * v)) * 16.0f;
-                if(a < 0.0f) a = 0.0f;
-                if(a > 1.0f) a = 1.0f;
+                float a = shz_saturatef((1.0f - shz_sqrtf_fsrra(u * u + v * v)) * 16.0f);
                 disc[y * 64 + x] = (uint16_t)(((int)(a * 15.0f + 0.5f) << 12) | 0x0fff);
             }
         disc_tex = pvr_mem_malloc(64 * 64 * 2);
@@ -1133,42 +1125,27 @@ static inline void emit(float x, float y, float z, float u, float v,
     emit_oc(x, y, z, u, v, col, 0, flags);
 }
 
-/* Camera basis and view matrix, shared by the splats and the polygons. */
-static float cam_eye[3], cam_r[3], cam_u[3], cam_f[3];
+/* XMTRX holds world -> screen for the whole frame, shared by the splats and
+   the polygons: a transformed point is (sx * z, sy * z, z), z being the depth
+   in front of the camera. */
+static shz_vec3_t cam_eye;
 
 static void camera_setup(void) {
-    /* Camera basis. */
-    float ce = cosf(cam_el), se = sinf(cam_el);
-    float ca = cosf(cam_az), sa = sinf(cam_az);
-    float ex = cam_dist * ce * sa;
-    float ey = cam_ty + cam_dist * se;
-    float ez = cam_dist * ce * ca;
-    /* forward = normalize(target - eye) */
-    float fx = -ce * sa, fy = -se, fz = -ce * ca;
-    /* right = normalize(forward x worldUp) */
-    float rx = -fz, ry = 0.0f, rz = fx;
-    float rl = 1.0f / sqrtf(rx * rx + rz * rz);
-    rx *= rl; rz *= rl;
-    /* up = right x forward */
-    float ux = ry * fz - rz * fy;
-    float uy = rz * fx - rx * fz;
-    float uz = rx * fy - ry * fx;
+    const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
+    /* focal length, screen centre and the pull back to the eye, looking down
+       -z, then the orbit about the target */
+    shz_xmtrx_init_upper_triangular(focal,
+                                    shz_vec2_init(0.0f, -focal),
+                                    shz_vec3_init(-cx, -cy, -1.0f),
+                                    shz_vec4_init(cx * cam_dist, cy * cam_dist, cam_dist, 1.0f));
+    shz_xmtrx_rotate_x(cam_el);
+    shz_xmtrx_rotate_y(-cam_az);
+    shz_xmtrx_translate(0.0f, -cam_ty, 0.0f);
 
-    /* World -> camera matrix into the SH-4's XMTRX, so each splat centre is
-       transformed by a single ftrv. matrix_t is column-major for ftrv. */
-    static matrix_t view __attribute__((aligned(32)));
-    view[0][0] = rx; view[0][1] = ux; view[0][2] = fx; view[0][3] = 0.0f;
-    view[1][0] = ry; view[1][1] = uy; view[1][2] = fy; view[1][3] = 0.0f;
-    view[2][0] = rz; view[2][1] = uz; view[2][2] = fz; view[2][3] = 0.0f;
-    view[3][0] = -(rx * ex + ry * ey + rz * ez);
-    view[3][1] = -(ux * ex + uy * ey + uz * ez);
-    view[3][2] = -(fx * ex + fy * ey + fz * ez);
-    view[3][3] = 1.0f;
-    mat_load(&view);
-    cam_eye[0] = ex; cam_eye[1] = ey; cam_eye[2] = ez;
-    cam_r[0] = rx; cam_r[1] = ry; cam_r[2] = rz;
-    cam_u[0] = ux; cam_u[1] = uy; cam_u[2] = uz;
-    cam_f[0] = fx; cam_f[1] = fy; cam_f[2] = fz;
+    const shz_sincos_t el = shz_sincosf(cam_el), az = shz_sincosf(cam_az);
+    cam_eye = shz_vec3_init(cam_dist * el.cos * az.sin,
+                            cam_ty + cam_dist * el.sin,
+                            cam_dist * el.cos * az.cos);
 }
 
 /* A glowing dot (core + halo) where the light is. Uses XMTRX, so call it
@@ -1193,31 +1170,33 @@ static void emit_round_sprite(const uint32_t *hs, float sx, float sy, float iz,
 
 /* The marker's depth (1/z), or 0 if it's behind the camera. */
 static float light_marker_iz(void) {
-    float x = light_pos[0], y = light_pos[1], z = light_pos[2];
-    mat_trans_single3_nodiv(x, y, z);
-    return z < 0.25f ? 0.0f : frsqrt(z * z);
+    const float z = shz_xmtrx_transform_point3(light_pos).z;
+    return z < 0.25f ? 0.0f : shz_invf_fsrra(z);
 }
 
 static void draw_light_marker(void) {
-    float x = light_pos[0], y = light_pos[1], z = light_pos[2];
-    mat_trans_single3_nodiv(x, y, z);
-    if(z < 0.25f)
+    const shz_vec3_t p = shz_xmtrx_transform_point3(light_pos);
+    if(p.z < 0.25f)
         return;
-    float iz = frsqrt(z * z), fiz = focal * iz;
-    float sx = SCREEN_W * 0.5f + fiz * x, sy = SCREEN_H * 0.5f - fiz * y;
-    float r = fiz * 0.03f * cam_default[2];
+    const float iz = shz_invf_fsrra(p.z);
+    const float sx = p.x * iz, sy = p.y * iz;
+    const float r = focal * iz * 0.03f * cam_default[2];
     const uint32_t *hs = (const uint32_t *)&hdr_plain;
     emit_round_sprite(hs, sx, sy, iz, r * 4.0f, 0x50ffd080);  /* halo */
     emit_round_sprite(hs, sx, sy, iz, r, 0xffffffe0);         /* core */
 }
 
 static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3, float light_iz);
+                           uint32_t h2, uint32_t h3, const uint8_t *glow, float light_iz);
+
+/* The glow mode's warm offset colour. */
+static inline uint32_t glow_offset(uint32_t g) {
+    return (g << 16) | ((g * 210 >> 8) << 8) | (g * 140 >> 8);
+}
 
 static inline __attribute__((always_inline)) void render_splats_mode(const int mode, const int scan,
                                                                      const int presort) {
 
-    const float cx = SCREEN_W * 0.5f, cy = SCREEN_H * 0.5f;
     const float k = sigma_k * size_mul[size_mode];   /* quad half-size in sigmas */
     const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
     const float max_r = 220.0f * res_scale;          /* skip splats this big: fill-rate killers */
@@ -1225,10 +1204,14 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         (mode == LIGHT_FOG || mode == LIGHT_DIFFUSE_FOG) ? &hdr_fog :
         (mode == LIGHT_GLOW) ? &hdr_spec : &hdr_plain;
     const uint32_t *hsrc = (const uint32_t *)hdr;
-    const float lpx = light_pos[0], lpy = light_pos[1], lpz = light_pos[2];
+    const shz_vec3_t lp = light_pos;
     const float lr2 = light_range2;
-    const float band = scan_band, inv_band = 1.0f / scan_band;
+    const float band = scan_band, inv_band = shz_invf_fsrra(scan_band);
     const uint32_t h0 = hsrc[0], h1 = hsrc[1], h2 = hsrc[2], h3 = hsrc[3];
+    sorted_splat_t *const recs = sort_recs;
+    float *const izs = sort_iz;
+    uint8_t *const glows = sort_glow;
+    const uint32_t *const lit = lit_cols;
     int drawn = 0;
     float izmin = 1e30f, izmax = 0.0f;
 
@@ -1239,65 +1222,57 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
     const splat_t *s = splats;
     const int limit = draw_count < detail_cap ? draw_count : detail_cap;
     for(int i = 0; i < limit; i++, s++) {
-        __builtin_prefetch(s + 2);
-        __builtin_prefetch((const char *)(s + 2) + 32);
+        SHZ_PREFETCH(s + 2);
+        SHZ_PREFETCH((const char *)(s + 2) + 32);
 
-        if(scan && s->py > clip_y)
+        if(scan && s->pos.y > clip_y)
             continue;                                /* not scanned in yet */
-        float xc = s->px, yc = s->py, zc = s->pz;
-        mat_trans_single3_nodiv(xc, yc, zc);
-        if(zc < 0.25f)
+        const shz_vec3_t p = shz_xmtrx_transform_point3(s->pos);
+        if(p.z < 0.25f)
             continue;
 
-        float iz = frsqrt(zc * zc);                  /* 1/z without fdiv */
-        float fiz = focal * iz;
-        float sx = cx + fiz * xc;
-        float sy = cy - fiz * yc;
+        const float iz = shz_invf_fsrra(p.z);
+        const float sx = p.x * iz;
+        const float sy = p.y * iz;
         if(sx < -max_r || sx > SCREEN_W + max_r || sy < -max_r || sy > SCREEN_H + max_r)
             continue;
 
-        /* Rotate the covariance factor's columns into camera space (ftrv with
-           w = 0 ignores the translation), then apply the perspective
-           Jacobian: each column becomes a 2D vector g, and
-           Sigma2D = fiz^2 * sum(g g^T). */
-        float px = xc * iz, py = yc * iz;
-        float ax0 = s->m[0][0], ay0 = s->m[0][1], az0 = s->m[0][2];
-        float ax1 = s->m[1][0], ay1 = s->m[1][1], az1 = s->m[1][2];
-        float ax2 = s->m[2][0], ay2 = s->m[2][1], az2 = s->m[2][2];
-        mat_trans_normal3(ax0, ay0, az0);
-        mat_trans_normal3(ax1, ay1, az1);
-        mat_trans_normal3(ax2, ay2, az2);
-        float g00 = ax0 - px * az0, g10 = py * az0 - ay0;
-        float g01 = ax1 - px * az1, g11 = py * az1 - ay1;
-        float g02 = ax2 - px * az2, g12 = py * az2 - ay2;
-        float f2 = fiz * fiz;
+        /* Take the covariance factor's columns to screen space (w = 0 ignores
+           the translation). With the projection already in XMTRX, taking
+           (sx, sy) * z off each leaves the perspective Jacobian's result, a
+           2D vector g, and Sigma2D = iz^2 * sum(g g^T). */
+        const shz_vec3_t c0 = shz_xmtrx_transform_vec3(s->m[0].xyz);
+        const shz_vec3_t c1 = shz_xmtrx_transform_vec3(s->m[1].xyz);
+        const shz_vec3_t c2 = shz_xmtrx_transform_vec3(s->m[2].xyz);
+        const shz_vec3_t gx = shz_vec3_init(c0.x - sx * c0.z, c1.x - sx * c1.z, c2.x - sx * c2.z);
+        const shz_vec3_t gy = shz_vec3_init(c0.y - sy * c0.z, c1.y - sy * c1.z, c2.y - sy * c2.z);
+        const shz_vec2_t gxx_gxy = shz_vec3_dot2(gx, gx, gy);
+        const float iz2 = iz * iz;
         /* plus the usual 0.3 px^2 low-pass so splats never vanish */
-        float A = f2 * (g00 * g00 + g01 * g01 + g02 * g02) + 0.3f;
-        float B = f2 * (g00 * g10 + g01 * g11 + g02 * g12);
-        float C = f2 * (g10 * g10 + g11 * g11 + g12 * g12) + 0.3f;
+        const float A = shz_fmaf(iz2, gxx_gxy.x, 0.3f);
+        const float B = iz2 * gxx_gxy.y;
+        const float C = shz_fmaf(iz2, shz_vec3_magnitude_sqr(gy), 0.3f);
 
-        /* Eigen-decomposition of [[A B][B C]]; sqrt(x) = x * fsrra(x). */
-        float mid = 0.5f * (A + C);
-        float hd = 0.5f * (A - C);
-        float rr = hd * hd + B * B + 1e-12f;
-        float r = rr * frsqrt(rr);
-        float l1 = mid + r;
-        float l2 = mid - r;
-        if(l2 < 0.1f) l2 = 0.1f;
+        /* Eigen-decomposition of [[A B][B C]] */
+        const float mid = 0.5f * (A + C);
+        const float hd = 0.5f * (A - C);
+        const float r = shz_sqrtf_fsrra(hd * hd + B * B + 1e-12f);
+        const float l1 = mid + r;
+        const float l2 = shz_fmaxf(mid - r, 0.1f);
 
-        float r1 = k * l1 * frsqrt(l1);
+        float r1 = k * shz_sqrtf_fsrra(l1);
         if(r1 > max_r)
             continue;
-        float r2 = k * l2 * frsqrt(l2);
+        float r2 = k * shz_sqrtf_fsrra(l2);
         if(r1 > splat_clamp_r) {                     /* shrink the biggest (self-test) */
-            r2 *= splat_clamp_r / r1;
+            r2 *= shz_divf_fsrra(splat_clamp_r, r1);
             r1 = splat_clamp_r;
         }
 
         float vx = B, vy = l1 - A;
-        float len2 = vx * vx + vy * vy;
+        const float len2 = vx * vx + vy * vy;
         if(len2 > 1e-12f) {
-            float inv = frsqrt(len2);
+            const float inv = shz_inv_sqrtf_fsrra(len2);
             vx *= inv; vy *= inv;
         }
         else {
@@ -1307,26 +1282,23 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         float ax = vx * r1, ay = vy * r1;            /* major axis */
         float bx = -vy * r2, by = vx * r2;           /* minor axis */
 
-        float ext_x = fabsf(ax) + fabsf(bx);
-        float ext_y = fabsf(ay) + fabsf(by);
+        float ext_x = shz_fabsf(ax) + shz_fabsf(bx);
+        float ext_y = shz_fabsf(ay) + shz_fabsf(by);
         if(sx + ext_x < 0.0f || sx - ext_x > SCREEN_W ||
            sy + ext_y < 0.0f || sy - ext_y > SCREEN_H)
             continue;
 
-        uint32_t col = s->argb, spec = 0;
+        uint32_t col = s->argb, glow = 0;
         if(mode == LIGHT_GLOW) {
             /* Additive warm glow in the offset colour: no normals, ~10 ops. */
-            float lx = lpx - s->px, ly = lpy - s->py, lz = lpz - s->pz;
-            float d2 = lx * lx + ly * ly + lz * lz + 1e-4f;
-            float ia = frsqrt(lr2 + d2);
-            float atten = lr2 * ia * ia;             /* r^2 / (r^2 + d^2) */
-            int g = (int)(atten * atten * atten * 190.0f);
-            spec = (g << 16) | ((g * 210 >> 8) << 8) | (g * 140 >> 8);
+            const float d2 = shz_vec3_distance_sqr(lp, s->pos) + 1e-4f;
+            const float atten = lr2 * shz_invf_fsrra(lr2 + d2);   /* r^2 / (r^2 + d^2) */
+            glow = (int)(atten * atten * atten * 190.0f);
         }
         if(mode == LIGHT_DIFFUSE || mode == LIGHT_DIFFUSE_FOG)
-            col = lit_cols[i];                       /* from update_lighting() */
+            col = lit[i];                            /* from update_lighting() */
         if(scan) {
-            float below = clip_y - s->py;
+            float below = clip_y - s->pos.y;
             if(below < band) {                       /* glow just under the scan plane */
                 int t = (int)((1.0f - below * inv_band) * 230.0f);
                 uint32_t r = (col >> 16) & 255, g = (col >> 8) & 255, b = col & 255;
@@ -1338,10 +1310,14 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
         }
 
         if(presort) {                                /* keep it for the depth sort */
-            sorted_splat_t *r = &sort_recs[drawn++];
+            sorted_splat_t *r = &recs[drawn];
+            shz_dcache_alloc_line(r);
             r->sx = sx; r->sy = sy; r->iz = iz;
             r->ax = ax; r->ay = ay; r->bx = bx; r->by = by;
-            r->col = col; r->spec = spec;
+            r->col = col;
+            izs[drawn] = iz;
+            if(mode == LIGHT_GLOW) glows[drawn] = glow;
+            drawn++;
             if(iz < izmin) izmin = iz;
             if(iz > izmax) izmax = iz;
             continue;
@@ -1351,7 +1327,7 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
            then the 64-byte parallelogram (A, B, C; D is implied). */
         uint32_t *h = (uint32_t *)DR_TARGET();
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
-        h[4] = col; h[5] = spec; h[6] = 0; h[7] = 0;
+        h[4] = col; h[5] = mode == LIGHT_GLOW ? glow_offset(glow) : 0; h[6] = 0; h[7] = 0;
         DR_COMMIT(h);
 
         union { float f; uint32_t u; } *q = DR_TARGET();
@@ -1374,7 +1350,8 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
 
     const int marker = mode != LIGHT_OFF && mode != LIGHT_FOG;
     if(presort)
-        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3, marker ? light_marker_iz() : 0.0f);
+        emit_presorted(drawn, izmin, izmax, h0, h1, h2, h3, mode == LIGHT_GLOW ? sort_glow : NULL,
+                       marker ? light_marker_iz() : 0.0f);
     else if(marker)
         draw_light_marker();                         /* autosort puts it in its place */
     if(has_case && show_case)
@@ -1391,60 +1368,54 @@ static inline __attribute__((always_inline)) void render_splats_mode(const int m
 /* ------------------------------------------------------------------------ */
 
 #define NEAR_Z 0.3f
-typedef struct { float x, y, z, u, v; uint32_t c, oc; } pv_t;   /* camera-space vertex */
+typedef struct { shz_vec3_t p; shz_vec2_t uv; uint32_t c, oc; } pv_t;
 
 static uint32_t lerp_argb(uint32_t a, uint32_t b, float t) {
     uint32_t out = 0;
     for(int sh = 0; sh < 32; sh += 8) {
         float ca = (float)((a >> sh) & 255), cb = (float)((b >> sh) & 255);
-        out |= (uint32_t)(ca + (cb - ca) * t) << sh;
+        out |= (uint32_t)shz_lerpf(ca, cb, t) << sh;
     }
     return out;
 }
 
-/* Transform world-space polygon corners into camera space (XMTRX holds the
-   view), clip against the near plane, project and emit it as one strip. The
-   polygon header must already have been sent. uv and ocol may be NULL. */
-static void draw_poly_ex(const float (*w)[3], const float (*uv)[2], const uint32_t *col,
+static pv_t lerp_pv(const pv_t *a, const pv_t *b, float t) {
+    return (pv_t){ shz_vec3_lerp(a->p, b->p, t), shz_vec2_lerp(a->uv, b->uv, t),
+                   lerp_argb(a->c, b->c, t), t < 0.5f ? a->oc : b->oc };
+}
+
+/* Clip world-space polygon corners against the scan plane, take them to
+   screen space (XMTRX, see camera_setup), clip against the near plane, divide
+   and emit as one strip. The polygon header must already have been sent. uv
+   and ocol may be NULL. */
+static void draw_poly_ex(const shz_vec3_t *w, const shz_vec2_t *uv, const uint32_t *col,
                          const uint32_t *ocol, int n) {
-    pv_t wv[12], in[12], out[16];
+    pv_t src[12], in[12], out[16];
     int m = 0, nw = 0;
+    for(int i = 0; i < n; i++)
+        src[i] = (pv_t){ w[i], uv ? uv[i] : shz_vec2_fill(0.0f), col[i], ocol ? ocol[i] : 0 };
     /* world space: keep the part below the scan plane (transitions) */
     for(int i = 0; i < n; i++) {
-        const pv_t p = { w[i][0], w[i][1], w[i][2], uv ? uv[i][0] : 0.0f, uv ? uv[i][1] : 0.0f,
-                         col[i], ocol ? ocol[i] : 0 };
-        int j = (i + 1) % n;
-        const pv_t q = { w[j][0], w[j][1], w[j][2], uv ? uv[j][0] : 0.0f, uv ? uv[j][1] : 0.0f,
-                         col[j], ocol ? ocol[j] : 0 };
-        int pin = p.y <= clip_y, qin = q.y <= clip_y;
-        if(pin) wv[nw++] = p;
+        const pv_t *p = &src[i], *q = &src[(i + 1) % n];
+        int pin = p->p.y <= clip_y, qin = q->p.y <= clip_y;
+        if(pin) in[nw++] = *p;
         if(pin != qin) {
-            float t = (clip_y - p.y) / (q.y - p.y);
-            pv_t c = { p.x + (q.x - p.x) * t, clip_y, p.z + (q.z - p.z) * t,
-                       p.u + (q.u - p.u) * t, p.v + (q.v - p.v) * t,
-                       lerp_argb(p.c, q.c, t), t < 0.5f ? p.oc : q.oc };
-            wv[nw++] = c;
+            in[nw] = lerp_pv(p, q, shz_divf(clip_y - p->p.y, q->p.y - p->p.y));
+            in[nw++].p.y = clip_y;
         }
     }
     if(nw < 3)
         return;
     n = nw;
-    for(int i = 0; i < n; i++) {
-        float x = wv[i].x, y = wv[i].y, z = wv[i].z;
-        mat_trans_single3_nodiv(x, y, z);
-        in[i] = wv[i];
-        in[i].x = x; in[i].y = y; in[i].z = z;
-    }
+    for(int i = 0; i < n; i++)
+        in[i].p = shz_xmtrx_transform_point3(in[i].p);
     for(int i = 0; i < n; i++) {                       /* Sutherland-Hodgman, one plane */
         const pv_t *p = &in[i], *q = &in[(i + 1) % n];
-        int pin = p->z >= NEAR_Z, qin = q->z >= NEAR_Z;
+        int pin = p->p.z >= NEAR_Z, qin = q->p.z >= NEAR_Z;
         if(pin) out[m++] = *p;
         if(pin != qin) {
-            float t = (NEAR_Z - p->z) / (q->z - p->z);
-            pv_t c = { p->x + (q->x - p->x) * t, p->y + (q->y - p->y) * t, NEAR_Z,
-                       p->u + (q->u - p->u) * t, p->v + (q->v - p->v) * t,
-                       lerp_argb(p->c, q->c, t), t < 0.5f ? p->oc : q->oc };
-            out[m++] = c;
+            out[m] = lerp_pv(p, q, shz_divf(NEAR_Z - p->p.z, q->p.z - p->p.z));
+            out[m++].p.z = NEAR_Z;
         }
     }
     if(m < 3)
@@ -1458,31 +1429,28 @@ static void draw_poly_ex(const float (*w)[3], const float (*uv)[2], const uint32
     }
     for(int i = 0; i < k; i++) {
         const pv_t *v = &out[order[i]];
-        float iz = 1.0f / v->z;
-        emit_oc(SCREEN_W * 0.5f + focal * v->x * iz, SCREEN_H * 0.5f - focal * v->y * iz, iz,
-                v->u, v->v, v->c, v->oc, i == k - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX);
+        const float iz = shz_invf_fsrra(v->p.z);
+        emit_oc(v->p.x * iz, v->p.y * iz, iz, v->uv.x, v->uv.y, v->c, v->oc,
+                i == k - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX);
     }
 }
 
-static void draw_poly(const float (*w)[3], const uint32_t *col, int n) {
+static void draw_poly(const shz_vec3_t *w, const uint32_t *col, int n) {
     draw_poly_ex(w, NULL, col, NULL, n);
 }
 
 /* Box corner i: bit 0 = x, bit 1 = y, bit 2 = z (0 = lo, 1 = hi). */
-static void box_corners(const float lo[3], const float hi[3], float c[8][3]) {
-    for(int i = 0; i < 8; i++) {
-        c[i][0] = (i & 1) ? hi[0] : lo[0];
-        c[i][1] = (i & 2) ? hi[1] : lo[1];
-        c[i][2] = (i & 4) ? hi[2] : lo[2];
-    }
+static void box_corners(shz_vec3_t lo, shz_vec3_t hi, shz_vec3_t c[8]) {
+    for(int i = 0; i < 8; i++)
+        c[i] = shz_vec3_init((i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z);
 }
 
 /* Faces (corner indices) with their outward normals; bottom face last. */
 static const int box_faces[6][4] = {
     {0, 4, 6, 2}, {1, 3, 7, 5}, {2, 6, 7, 3}, {0, 2, 3, 1}, {4, 5, 7, 6}, {0, 1, 5, 4}
 };
-static const float box_normals[6][3] = {
-    {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, -1, 0}
+static const shz_vec3_t box_normals[6] = {
+    {{{-1, 0, 0}}}, {{{1, 0, 0}}}, {{{0, 1, 0}}}, {{{0, 0, -1}}}, {{{0, 0, 1}}}, {{{0, -1, 0}}}
 };
 
 static uint32_t pack_rgb(float r, float g, float b, uint32_t a) {
@@ -1498,12 +1466,11 @@ static uint32_t pack_rgb(float r, float g, float b, uint32_t a) {
 
 /* How strongly the moving light reaches world point p (0 when the light is
    off), and the unit vector towards it. */
-static float light_at(const float *p, float *l) {
-    float lx = light_pos[0] - p[0], ly = light_pos[1] - p[1], lz = light_pos[2] - p[2];
-    float d2 = lx * lx + ly * ly + lz * lz + 1e-4f;
-    float inv = 1.0f / sqrtf(d2);
-    l[0] = lx * inv; l[1] = ly * inv; l[2] = lz * inv;
-    return light_range2 / (light_range2 + d2);
+static float light_at(shz_vec3_t p, shz_vec3_t *l) {
+    const shz_vec3_t d = shz_vec3_sub(light_pos, p);
+    const float d2 = shz_vec3_magnitude_sqr(d) + 1e-4f;
+    *l = shz_vec3_scale(d, shz_inv_sqrtf_fsrra(d2));
+    return shz_divf_fsrra(light_range2, light_range2 + d2);
 }
 
 static int light_is_moving(void) {
@@ -1525,35 +1492,33 @@ static int light_is_moving(void) {
 /* One bump-mapped convex polygon of nv corners (in order) with uv given;
    n its normal, ud/vd the world directions of the texture's u and v axes.
    Pass 0 writes the bump intensity, pass 1 the colour, scaled by `shine`. */
-static void bumped_poly(const float (*w)[3], const float (*uv)[2], int nv, const float *n,
-                        const float *ud, const float *vd, int pass, float shine) {
+static void bumped_poly(const shz_vec3_t *w, const shz_vec2_t *uv, int nv, shz_vec3_t n,
+                        shz_vec3_t ud, shz_vec3_t vd, int pass, float shine) {
     const int lit = light_is_moving();
-    float mid[3] = { 0, 0, 0 }, lc[3];
-    for(int v = 0; v < nv; v++)
-        for(int a = 0; a < 3; a++) mid[a] += w[v][a] / nv;
-    /* light rotation Q around the normal, from the centre so it never wraps */
-    if(lit) light_at(mid, lc);
-    else { lc[0] = 0.45f; lc[1] = 0.80f; lc[2] = 0.40f; }
-    float q = atan2f(lc[0] * vd[0] + lc[1] * vd[1] + lc[2] * vd[2],
-                     lc[0] * ud[0] + lc[1] * ud[1] + lc[2] * ud[2]);
-    if(q < 0.0f) q += 2.0f * F_PI;
+    const shz_vec3_t key = shz_vec3_init(0.45f, 0.80f, 0.40f);     /* studio key light */
+    float q = 0.0f;
+    if(pass == 0) {
+        /* light rotation Q around the normal, from the centre so it never wraps */
+        shz_vec3_t lc = key;
+        if(lit) {
+            shz_vec3_t mid = w[0];
+            for(int v = 1; v < nv; v++) mid = shz_vec3_add(mid, w[v]);
+            light_at(shz_vec3_divf_fsrra(mid, nv), &lc);
+        }
+        const shz_vec2_t uv_l = shz_vec3_dot2(lc, ud, vd);
+        q = shz_atan2f(uv_l.y, uv_l.x);
+        if(q < 0.0f) q += SHZ_F_TAU;
+    }
 
     uint32_t col[8], oc[8];
     for(int v = 0; v < nv; v++) {
-        float l[3], bright;
-        if(lit) {
-            bright = 0.40f + 1.6f * light_at(w[v], l);
-        }
-        else {
-            l[0] = 0.45f; l[1] = 0.80f; l[2] = 0.40f;    /* studio key light */
-            bright = 1.0f;
-        }
-        float d = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
-        if(d < 0.0f) d = 0.0f;
-        if(d > 1.0f) d = 1.0f;
+        shz_vec3_t l = key;
+        float bright = 1.0f;
+        if(lit)
+            bright = 0.40f + 1.6f * light_at(w[v], &l);
         if(pass == 0) {
             col[v] = 0;
-            oc[v] = pvr_pack_bump(0.8f, asinf(d), q);    /* light elevation, rotation */
+            oc[v] = pvr_pack_bump(0.8f, shz_asinf(shz_saturatef(shz_vec3_dot(n, l))), q);    /* light elevation, rotation */
         }
         else {
             bright *= shine;
@@ -1565,80 +1530,68 @@ static void bumped_poly(const float (*w)[3], const float (*uv)[2], int nv, const
 }
 
 /* Octagon in the xz plane: rectangle [ax,bx] x [az,bz] with corners cut by k. */
-static void octagon(float ax, float bx, float az, float bz, float k, float y, float o[8][3]) {
+static void octagon(float ax, float bx, float az, float bz, float k, float y, shz_vec3_t o[8]) {
     const float x[8] = { ax + k, bx - k, bx, bx, bx - k, ax + k, ax, ax };
     const float z[8] = { az, az, az + k, bz - k, bz, bz, bz - k, az + k };
-    for(int i = 0; i < 8; i++) { o[i][0] = x[i]; o[i][1] = y; o[i][2] = z[i]; }
+    for(int i = 0; i < 8; i++) o[i] = shz_vec3_init(x[i], y, z[i]);
 }
 
 /* A plinth face from its corners: outward normal (away from the plinth's
    centre line), texture axes along its first edge, uv in world units. */
-static void plinth_face(const float (*w)[3], int nv, int pass, float tile) {
-    float e1[3], e2[3], n[3], ud[3], vd[3];
-    for(int a = 0; a < 3; a++) { e1[a] = w[1][a] - w[0][a]; e2[a] = w[nv - 1][a] - w[0][a]; }
-    n[0] = e1[1] * e2[2] - e1[2] * e2[1];
-    n[1] = e1[2] * e2[0] - e1[0] * e2[2];
-    n[2] = e1[0] * e2[1] - e1[1] * e2[0];
-    float cx = 0, cy = 0, cz = 0;
-    for(int v = 0; v < nv; v++) { cx += w[v][0] / nv; cy += w[v][1] / nv; cz += w[v][2] / nv; }
-    float out = (cx - 0.5f * (plinth_lo[0] + plinth_hi[0])) * n[0]
-              + (cy - plinth_lo[1]) * n[1]
-              + (cz - 0.5f * (plinth_lo[2] + plinth_hi[2])) * n[2];
-    float nl = 1.0f / sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    if(out < 0.0f) nl = -nl;
-    float l1 = 1.0f / sqrtf(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]);
-    for(int a = 0; a < 3; a++) { n[a] *= nl; ud[a] = e1[a] * l1; }
-    vd[0] = n[1] * ud[2] - n[2] * ud[1];               /* v = n x u, in the face */
-    vd[1] = n[2] * ud[0] - n[0] * ud[2];
-    vd[2] = n[0] * ud[1] - n[1] * ud[0];
-    float uv[8][2];
-    for(int v = 0; v < nv; v++) {
-        uv[v][0] = (w[v][0] * ud[0] + w[v][1] * ud[1] + w[v][2] * ud[2]) / tile;
-        uv[v][1] = (w[v][0] * vd[0] + w[v][1] * vd[1] + w[v][2] * vd[2]) / tile;
-    }
-    bumped_poly(w, (const float (*)[2])uv, nv, n, ud, vd, pass, 1.0f);
+static void plinth_face(const shz_vec3_t *w, int nv, int pass, float tile) {
+    const shz_vec3_t e1 = shz_vec3_sub(w[1], w[0]), e2 = shz_vec3_sub(w[nv - 1], w[0]);
+    shz_vec3_t n = shz_vec3_normalize(shz_vec3_cross(e1, e2));
+    shz_vec3_t mid = w[0];
+    for(int v = 1; v < nv; v++) mid = shz_vec3_add(mid, w[v]);
+    const shz_vec3_t axis = shz_vec3_init(0.5f * (plinth_lo.x + plinth_hi.x), plinth_lo.y,
+                                          0.5f * (plinth_lo.z + plinth_hi.z));
+    if(shz_vec3_dot(shz_vec3_sub(shz_vec3_divf_fsrra(mid, nv), axis), n) < 0.0f)
+        n = shz_vec3_neg(n);
+    const shz_vec3_t ud = shz_vec3_normalize(e1);
+    const shz_vec3_t vd = shz_vec3_cross(n, ud);       /* v = n x u, in the face */
+    const float inv_tile = shz_invf_fsrra(tile);
+    shz_vec2_t uv[8];
+    for(int v = 0; v < nv; v++)
+        uv[v] = shz_vec2_scale(shz_vec3_dot2(w[v], ud, vd), inv_tile);
+    bumped_poly(w, uv, nv, n, ud, vd, pass, 1.0f);
 }
 
 /* Marble plinth: an octagonal prism (vertical edges chamfered at 45 degrees)
    with a 45-degree bevel around the top edge up to an inset top face. */
 static void draw_plinth(int pass) {
     const float c = plinth_chamfer;
-    const float ax = plinth_lo[0], bx = plinth_hi[0], az = plinth_lo[2], bz = plinth_hi[2];
-    const float y0 = plinth_lo[1], y1 = plinth_hi[1], ym = y1 - c;
-    const float tile = 0.85f * fmaxf(bx - ax, bz - az);
-    float lo8[8][3], mid8[8][3], top8[8][3];
+    const float ax = plinth_lo.x, bx = plinth_hi.x, az = plinth_lo.z, bz = plinth_hi.z;
+    const float y0 = plinth_lo.y, y1 = plinth_hi.y, ym = y1 - c;
+    const float tile = 0.85f * shz_fmaxf(bx - ax, bz - az);
+    shz_vec3_t lo8[8], mid8[8], top8[8];
     octagon(ax, bx, az, bz, c, y0, lo8);
     octagon(ax, bx, az, bz, c, ym, mid8);
     /* inset by c; corner cut c*(sqrt2 - 1) keeps the corner bevels at 45 degrees */
     octagon(ax + c, bx - c, az + c, bz - c, c * 0.41421356f, y1, top8);
 
     if(pass == 0)
-        pvr_prim(&plinth_bump_hdr, sizeof(plinth_bump_hdr));
+        TA_SUBMIT(&plinth_bump_hdr);
     else
-        pvr_prim(&plinth_col_hdr, sizeof(plinth_col_hdr));
+        TA_SUBMIT(&plinth_col_hdr);
     for(int i = 0; i < 8; i++) {
         int j = (i + 1) & 7;
-        const float side[4][3] = {
-            { lo8[i][0], lo8[i][1], lo8[i][2] }, { lo8[j][0], lo8[j][1], lo8[j][2] },
-            { mid8[j][0], mid8[j][1], mid8[j][2] }, { mid8[i][0], mid8[i][1], mid8[i][2] } };
+        const shz_vec3_t side[4] = { lo8[i], lo8[j], mid8[j], mid8[i] };
         plinth_face(side, 4, pass, tile);
-        const float bevel[4][3] = {
-            { mid8[i][0], mid8[i][1], mid8[i][2] }, { mid8[j][0], mid8[j][1], mid8[j][2] },
-            { top8[j][0], top8[j][1], top8[j][2] }, { top8[i][0], top8[i][1], top8[i][2] } };
+        const shz_vec3_t bevel[4] = { mid8[i], mid8[j], top8[j], top8[i] };
         plinth_face(bevel, 4, pass, tile);
     }
-    plinth_face((const float (*)[3])top8, 8, pass, tile);
+    plinth_face(top8, 8, pass, tile);
 
     /* the engraved brass plaques, front and back */
-    static const float puv[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
-    static const float down[3] = { 0, -1, 0 };
+    static const shz_vec2_t puv[4] = { {{{0, 0}}}, {{{1, 0}}}, {{{1, 1}}}, {{{0, 1}}} };
+    const shz_vec3_t down = shz_vec3_init(0.0f, -1.0f, 0.0f);
     if(pass == 0)
-        pvr_prim(&plaque_bump_hdr, sizeof(plaque_bump_hdr));
+        TA_SUBMIT(&plaque_bump_hdr);
     else
-        pvr_prim(&plaque_col_hdr, sizeof(plaque_col_hdr));
+        TA_SUBMIT(&plaque_col_hdr);
     for(int k = 0; k < 2; k++) {
-        const float (*fr)[3] = (const float (*)[3])plaque_pts[k];
-        const float (*bk)[3] = (const float (*)[3])plaque_back[k];
+        const shz_vec3_t *fr = plaque_pts[k], *bk = plaque_back[k];
+        const shz_vec3_t centre = shz_vec3_lerp(fr[0], fr[2], 0.5f);
         bumped_poly(fr, puv, 4, plaque_n[k], plaque_right[k], down, pass, 1.15f);
 
         /* edge strips back to the stone: top, right, bottom, left. They
@@ -1647,114 +1600,98 @@ static void draw_plinth(int pass) {
         const float rim_u = 7.0f / PLAQUE_W, rim_v = 7.0f / PLAQUE_H;
         for(int e = 0; e < 4; e++) {
             int a0 = e, a1 = (e + 1) & 3;
-            const float w[4][3] = {
-                { fr[a0][0], fr[a0][1], fr[a0][2] }, { fr[a1][0], fr[a1][1], fr[a1][2] },
-                { bk[a1][0], bk[a1][1], bk[a1][2] }, { bk[a0][0], bk[a0][1], bk[a0][2] } };
-            float uv[4][2];
+            const shz_vec3_t w[4] = { fr[a0], fr[a1], bk[a1], bk[a0] };
+            shz_vec2_t uv[4] = { puv[a0], puv[a1], puv[a1], puv[a0] };
             for(int v = 0; v < 4; v++) {
-                const float *src = puv[v < 2 ? (v == 0 ? a0 : a1) : (v == 2 ? a1 : a0)];
-                if(e == 0 || e == 2) { uv[v][0] = src[0]; uv[v][1] = e == 0 ? rim_v : 1.0f - rim_v; }
-                else { uv[v][0] = e == 1 ? 1.0f - rim_u : rim_u; uv[v][1] = src[1]; }
+                if(e == 0 || e == 2) uv[v].y = e == 0 ? rim_v : 1.0f - rim_v;
+                else uv[v].x = e == 1 ? 1.0f - rim_u : rim_u;
             }
-            /* outward normal and texture axes of this strip */
-            float ud[3], n[3], vd[3];
-            float el = 0.0f, nl = 0.0f;
-            for(int ax = 0; ax < 3; ax++) { ud[ax] = fr[a1][ax] - fr[a0][ax]; el += ud[ax] * ud[ax]; }
-            el = 1.0f / sqrtf(el);
-            for(int ax = 0; ax < 3; ax++) {
-                ud[ax] *= el;
-                /* away from the plaque's centre, within the strip's plane */
-                n[ax] = 0.5f * (fr[a0][ax] + fr[a1][ax]) - 0.5f * (fr[0][ax] + fr[2][ax]);
-            }
-            float along = n[0] * ud[0] + n[1] * ud[1] + n[2] * ud[2];
-            for(int ax = 0; ax < 3; ax++) { n[ax] -= along * ud[ax]; nl += n[ax] * n[ax]; }
-            nl = 1.0f / sqrtf(nl);
-            for(int ax = 0; ax < 3; ax++) n[ax] *= nl;
-            vd[0] = n[1] * ud[2] - n[2] * ud[1];
-            vd[1] = n[2] * ud[0] - n[0] * ud[2];
-            vd[2] = n[0] * ud[1] - n[1] * ud[0];
-            bumped_poly(w, (const float (*)[2])uv, 4, n, ud, vd, pass, 1.15f);
+            /* outward normal and texture axes of this strip: away from the
+               plaque's centre, within the strip's plane */
+            const shz_vec3_t ud = shz_vec3_normalize(shz_vec3_sub(fr[a1], fr[a0]));
+            const shz_vec3_t away = shz_vec3_sub(shz_vec3_lerp(fr[a0], fr[a1], 0.5f), centre);
+            const shz_vec3_t n = shz_vec3_normalize(shz_vec3_reject(away, ud));
+            const shz_vec3_t vd = shz_vec3_cross(n, ud);
+            bumped_poly(w, uv, 4, n, ud, vd, pass, 1.15f);
         }
     }
 }
 
 /* A world-space line as a screen-space quad `hw` pixels either side, cut by
    the scan plane and the near plane. The polygon header must be sent. */
-static void draw_segment(const float *wa, const float *wb, uint32_t col, float hw) {
-    float a[3] = { wa[0], wa[1], wa[2] }, b[3] = { wb[0], wb[1], wb[2] };
-    if(a[1] > clip_y && b[1] > clip_y)
+static void draw_segment(shz_vec3_t a, shz_vec3_t b, uint32_t col, float hw) {
+    if(a.y > clip_y && b.y > clip_y)
         return;
-    for(int k = 0; k < 2; k++) {                       /* scan plane */
-        float *p = k ? b : a, *q = k ? a : b;
-        if(p[1] > clip_y) {
-            float t = (clip_y - p[1]) / (q[1] - p[1]);
-            p[0] += (q[0] - p[0]) * t; p[2] += (q[2] - p[2]) * t; p[1] = clip_y;
-        }
+    if(a.y > clip_y) {                                 /* scan plane */
+        a = shz_vec3_lerp(a, b, shz_divf(clip_y - a.y, b.y - a.y));
+        a.y = clip_y;
     }
-    float p[2][3];
-    for(int k = 0; k < 2; k++) {
-        float x = k ? b[0] : a[0], y = k ? b[1] : a[1], z = k ? b[2] : a[2];
-        mat_trans_single3_nodiv(x, y, z);
-        p[k][0] = x; p[k][1] = y; p[k][2] = z;
+    else if(b.y > clip_y) {
+        b = shz_vec3_lerp(b, a, shz_divf(clip_y - b.y, a.y - b.y));
+        b.y = clip_y;
     }
-    if(p[0][2] < NEAR_Z && p[1][2] < NEAR_Z)
+    a = shz_xmtrx_transform_point3(a);
+    b = shz_xmtrx_transform_point3(b);
+    if(a.z < NEAR_Z && b.z < NEAR_Z)
         return;
-    for(int k = 0; k < 2; k++) {                       /* near plane */
-        if(p[k][2] < NEAR_Z) {
-            float *u = p[k], *v = p[1 - k];
-            float t = (NEAR_Z - u[2]) / (v[2] - u[2]);
-            u[0] += (v[0] - u[0]) * t; u[1] += (v[1] - u[1]) * t; u[2] = NEAR_Z;
-        }
+    if(a.z < NEAR_Z) {                                 /* near plane */
+        a = shz_vec3_lerp(a, b, shz_divf(NEAR_Z - a.z, b.z - a.z));
+        a.z = NEAR_Z;
     }
-    float sx[2], sy[2], iz[2];
-    for(int k = 0; k < 2; k++) {
-        iz[k] = 1.0f / p[k][2];
-        sx[k] = SCREEN_W * 0.5f + focal * p[k][0] * iz[k];
-        sy[k] = SCREEN_H * 0.5f - focal * p[k][1] * iz[k];
+    else if(b.z < NEAR_Z) {
+        b = shz_vec3_lerp(b, a, shz_divf(NEAR_Z - b.z, a.z - b.z));
+        b.z = NEAR_Z;
     }
-    float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
-    float len = sqrtf(dx * dx + dy * dy);
-    if(len < 0.25f)
+    const float iz[2] = { shz_invf_fsrra(a.z), shz_invf_fsrra(b.z) };
+    const float sx[2] = { a.x * iz[0], b.x * iz[1] }, sy[2] = { a.y * iz[0], b.y * iz[1] };
+    const float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
+    const float len2 = dx * dx + dy * dy;
+    if(len2 < 0.25f * 0.25f)
         return;
-    float nx = -dy / len * hw, ny = dx / len * hw;
+    const float s = hw * shz_inv_sqrtf_fsrra(len2);
+    const float nx = -dy * s, ny = dx * s;
     emit(sx[0] - nx, sy[0] - ny, iz[0], 0, 0, col, PVR_CMD_VERTEX);
     emit(sx[0] + nx, sy[0] + ny, iz[0], 0, 0, col, PVR_CMD_VERTEX);
     emit(sx[1] - nx, sy[1] - ny, iz[1], 0, 0, col, PVR_CMD_VERTEX);
     emit(sx[1] + nx, sy[1] + ny, iz[1], 0, 0, col, PVR_CMD_VERTEX_EOL);
 }
 
+/* A line in pieces, for emulators that sort per triangle. */
+#define EDGE_SEGS 8
+static void draw_edge(shz_vec3_t a, shz_vec3_t b, uint32_t col, float hw) {
+    shz_vec3_t p = a;
+    for(int i = 1; i <= EDGE_SEGS; i++) {
+        const shz_vec3_t q = shz_vec3_lerp(a, b, (float)i / EDGE_SEGS);
+        draw_segment(p, q, col, hw);
+        p = q;
+    }
+}
+
 /* The glowing scan plane: a faint cyan sheet (in a grid, for emulators that
    sort per triangle) with a bright rim, sorted against the splats per pixel
    so its bright line traces the object's real outline. */
 #define SCAN_GRID 6
-#define EDGE_SEGS 8
 static void draw_scan_plane(void) {
     int cased = has_case && show_case;
-    const float *lo3 = cased ? plinth_lo : scene_lo, *hi3 = cased ? plinth_hi : scene_hi;
-    float mx = 0.08f * (hi3[0] - lo3[0]), mz = 0.08f * (hi3[2] - lo3[2]);
-    float x0 = lo3[0] - mx, x1 = hi3[0] + mx, z0 = lo3[2] - mz, z1 = hi3[2] + mz, y = clip_y;
-    pvr_prim(&case_tr_hdr, sizeof(case_tr_hdr));
+    const shz_vec3_t lo3 = cased ? plinth_lo : scene_lo, hi3 = cased ? plinth_hi : scene_hi;
+    float mx = 0.08f * (hi3.x - lo3.x), mz = 0.08f * (hi3.z - lo3.z);
+    float x0 = lo3.x - mx, x1 = hi3.x + mx, z0 = lo3.z - mz, z1 = hi3.z + mz, y = clip_y;
+    TA_SUBMIT(&case_tr_hdr);
     const uint32_t sheet = 0x2c60e0ff;
     for(int i = 0; i < SCAN_GRID; i++) {
         for(int j = 0; j < SCAN_GRID; j++) {
-            float xa = x0 + (x1 - x0) * i / SCAN_GRID, xb = x0 + (x1 - x0) * (i + 1) / SCAN_GRID;
-            float za = z0 + (z1 - z0) * j / SCAN_GRID, zb = z0 + (z1 - z0) * (j + 1) / SCAN_GRID;
-            const float w[4][3] = { {xa, y, za}, {xb, y, za}, {xb, y, zb}, {xa, y, zb} };
+            float xa = shz_lerpf(x0, x1, (float)i / SCAN_GRID), xb = shz_lerpf(x0, x1, (float)(i + 1) / SCAN_GRID);
+            float za = shz_lerpf(z0, z1, (float)j / SCAN_GRID), zb = shz_lerpf(z0, z1, (float)(j + 1) / SCAN_GRID);
+            const shz_vec3_t w[4] = { shz_vec3_init(xa, y, za), shz_vec3_init(xb, y, za),
+                                      shz_vec3_init(xb, y, zb), shz_vec3_init(xa, y, zb) };
             const uint32_t c4[4] = { sheet, sheet, sheet, sheet };
             draw_poly(w, c4, 4);
         }
     }
-    const float r[4][3] = { {x0, y, z0}, {x1, y, z0}, {x1, y, z1}, {x0, y, z1} };
+    const shz_vec3_t r[4] = { shz_vec3_init(x0, y, z0), shz_vec3_init(x1, y, z0),
+                              shz_vec3_init(x1, y, z1), shz_vec3_init(x0, y, z1) };
     for(int e = 0; e < 4; e++)
-        for(int sgi = 0; sgi < EDGE_SEGS; sgi++) {
-            const float *a = r[e], *b = r[(e + 1) & 3];
-            float pa[3], pb[3];
-            for(int ax = 0; ax < 3; ax++) {
-                pa[ax] = a[ax] + (b[ax] - a[ax]) * (float)sgi / EDGE_SEGS;
-                pb[ax] = a[ax] + (b[ax] - a[ax]) * (float)(sgi + 1) / EDGE_SEGS;
-            }
-            draw_segment(pa, pb, 0xd090f8ff, 1.2f);
-        }
+        draw_edge(r[e], r[(e + 1) & 3], 0xd090f8ff, 1.2f);
 }
 
 /* Glass: each pane is split into a 4x4 grid and each edge into 8 pieces.
@@ -1762,15 +1699,15 @@ static void draw_scan_plane(void) {
    triangle (Flycast on OpenGL) need the smaller pieces to get it right. */
 #define GLASS_GRID 4
 
-static void glass_vertex_colour(const float *p, float alpha, int lit, uint32_t *out) {
+static void glass_vertex_colour(shz_vec3_t p, float alpha, int lit, uint32_t *out) {
     float level = 1.0f, a = alpha;
     if(lit) {
-        float l[3];
-        float at = light_at(p, l);
+        shz_vec3_t l;
+        float at = light_at(p, &l);
         level = 0.35f + 1.2f * at;                     /* follow the scene's light level */
         a += 0.25f * at * at * at;                     /* glint where the lamp comes close */
     }
-    *out = pack_rgb(0.72f * level, 0.82f * level, 0.92f * level, (uint32_t)(fminf(a, 1.0f) * 255.0f));
+    *out = pack_rgb(0.72f * level, 0.82f * level, 0.92f * level, (uint32_t)(shz_fminf(a, 1.0f) * 255.0f));
 }
 
 /* Glass panes: faint face-on, stronger at grazing angles (a cheap Fresnel
@@ -1780,45 +1717,38 @@ static void glass_vertex_colour(const float *p, float alpha, int lit, uint32_t *
    2 = panes facing it, plus the edges (presort: back before the splats,
    front after). */
 static void draw_glass(int which) {
-    float c[8][3];
+    shz_vec3_t c[8];
     box_corners(case_lo, case_hi, c);
     const int lit = light_is_moving();
-    pvr_prim(&case_tr_hdr, sizeof(case_tr_hdr));
+    TA_SUBMIT(&case_tr_hdr);
     for(int f = 0; f < 5; f++) {                       /* no bottom: it rests on the plinth */
-        const float *n = box_normals[f];
-        const float *p0 = c[box_faces[f][0]], *p1 = c[box_faces[f][1]], *p3 = c[box_faces[f][3]];
-        float cx = 0, cy = 0, cz = 0;
-        for(int v = 0; v < 4; v++) {
-            cx += c[box_faces[f][v]][0]; cy += c[box_faces[f][v]][1]; cz += c[box_faces[f][v]][2];
-        }
-        float vx = cam_eye[0] - cx * 0.25f, vy = cam_eye[1] - cy * 0.25f, vz = cam_eye[2] - cz * 0.25f;
-        float facing = n[0] * vx + n[1] * vy + n[2] * vz;
+        const shz_vec3_t n = box_normals[f];
+        const shz_vec3_t p0 = c[box_faces[f][0]], p1 = c[box_faces[f][1]], p3 = c[box_faces[f][3]];
+        const shz_vec3_t view = shz_vec3_sub(cam_eye, shz_vec3_lerp(p1, p3, 0.5f));
+        const float facing = shz_vec3_dot(n, view);
         if((which == 1 && facing > 0.0f) || (which == 2 && facing <= 0.0f))
             continue;
-        float cosv = fabsf(facing) / sqrtf(vx * vx + vy * vy + vz * vz);
+        float cosv = shz_fabsf(facing) * shz_vec3_magnitude_inv_fsrra(view);
         float fres = 1.0f - cosv;
         float alpha = 0.035f + 0.20f * fres * fres * fres;
 
         /* grid points: p0 + s*(p1-p0) + t*(p3-p0) */
-        float g[GLASS_GRID + 1][GLASS_GRID + 1][3];
+        shz_vec3_t g[GLASS_GRID + 1][GLASS_GRID + 1];
         uint32_t gc[GLASS_GRID + 1][GLASS_GRID + 1];
+        const shz_vec3_t ds = shz_vec3_scale(shz_vec3_sub(p1, p0), 1.0f / GLASS_GRID);
+        const shz_vec3_t dt = shz_vec3_scale(shz_vec3_sub(p3, p0), 1.0f / GLASS_GRID);
+        const float inv_h = shz_invf_fsrra(case_hi.y - case_lo.y);
         for(int i = 0; i <= GLASS_GRID; i++) {
+            const shz_vec3_t row = shz_vec3_add(p0, shz_vec3_scale(ds, i));
             for(int j = 0; j <= GLASS_GRID; j++) {
-                float su = (float)i / GLASS_GRID, tv = (float)j / GLASS_GRID;
-                for(int a = 0; a < 3; a++)
-                    g[i][j][a] = p0[a] + su * (p1[a] - p0[a]) + tv * (p3[a] - p0[a]);
-                float top = (g[i][j][1] - case_lo[1]) / (case_hi[1] - case_lo[1]);
+                g[i][j] = shz_vec3_add(row, shz_vec3_scale(dt, j));
+                float top = (g[i][j].y - case_lo.y) * inv_h;
                 glass_vertex_colour(g[i][j], alpha + 0.03f * top, lit, &gc[i][j]);
             }
         }
         for(int i = 0; i < GLASS_GRID; i++) {
             for(int j = 0; j < GLASS_GRID; j++) {
-                const float w[4][3] = {
-                    { g[i][j][0], g[i][j][1], g[i][j][2] },
-                    { g[i + 1][j][0], g[i + 1][j][1], g[i + 1][j][2] },
-                    { g[i + 1][j + 1][0], g[i + 1][j + 1][1], g[i + 1][j + 1][2] },
-                    { g[i][j + 1][0], g[i][j + 1][1], g[i][j + 1][2] },
-                };
+                const shz_vec3_t w[4] = { g[i][j], g[i + 1][j], g[i + 1][j + 1], g[i][j + 1] };
                 const uint32_t col[4] = { gc[i][j], gc[i + 1][j], gc[i + 1][j + 1], gc[i][j + 1] };
                 draw_poly(w, col, 4);
             }
@@ -1833,30 +1763,15 @@ static void draw_glass(int which) {
     };
     const float level = lit ? 0.45f : 1.0f;
     const uint32_t ec = pack_rgb(0.78f * level, 0.86f * level, 0.94f * level, 0x70);
-    float ctr[3], dc = 0.0f;
-    for(int ax = 0; ax < 3; ax++) {
-        ctr[ax] = 0.5f * (case_lo[ax] + case_hi[ax]);
-        dc += (cam_eye[ax] - ctr[ax]) * (cam_eye[ax] - ctr[ax]);
-    }
+    const float dc = shz_vec3_distance_sqr(cam_eye, shz_vec3_lerp(case_lo, case_hi, 0.5f));
     for(int e = 0; e < 12; e++) {
-        const float *ea = c[edges[e][0]], *eb = c[edges[e][1]];
+        const shz_vec3_t ea = c[edges[e][0]], eb = c[edges[e][1]];
         if(which) {
-            float de = 0.0f;
-            for(int ax = 0; ax < 3; ax++) {
-                float m = 0.5f * (ea[ax] + eb[ax]) - cam_eye[ax];
-                de += m * m;
-            }
+            const float de = shz_vec3_distance_sqr(shz_vec3_lerp(ea, eb, 0.5f), cam_eye);
             if((de > dc) != (which == 1))
                 continue;
         }
-        for(int sgi = 0; sgi < EDGE_SEGS; sgi++) {
-            float pa[3], pb[3];
-            for(int ax = 0; ax < 3; ax++) {
-                pa[ax] = ea[ax] + (eb[ax] - ea[ax]) * (float)sgi / EDGE_SEGS;
-                pb[ax] = ea[ax] + (eb[ax] - ea[ax]) * (float)(sgi + 1) / EDGE_SEGS;
-            }
-            draw_segment(pa, pb, ec, 0.7f);
-        }
+        draw_edge(ea, eb, ec, 0.7f);
     }
 }
 
@@ -1865,18 +1780,23 @@ static void draw_glass(int which) {
 /* light_iz: the light marker's depth, to draw it in its place among the
    splats (so the model hides it when it passes behind); 0 for none. */
 static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_t h1,
-                           uint32_t h2, uint32_t h3, float light_iz) {
-    static uint32_t count[SORT_BUCKETS];
+                           uint32_t h2, uint32_t h3, const uint8_t *glow, float light_iz) {
+    static uint32_t count[SORT_BUCKETS] __attribute__((aligned(32)));
+    const sorted_splat_t *const recs = sort_recs;
+    const float *const izs = sort_iz;
+    uint16_t *const keys = sort_keys, *const order = sort_order;
+    const uint32_t auv = spr_auv, buv = spr_buv, cuv = spr_cuv;
     if(n <= 0) {
         if(light_iz > 0.0f)
             draw_light_marker();
         return;
     }
-    float scale = (SORT_BUCKETS - 1) / (izmax - izmin + 1e-9f);
-    memset(count, 0, sizeof(count));
+    float scale = shz_divf_fsrra(SORT_BUCKETS - 1, izmax - izmin + 1e-9f);
+    shz_memset8(count, 0, sizeof(count));
     for(int i = 0; i < n; i++) {
-        int k = (int)((sort_recs[i].iz - izmin) * scale);
-        sort_keys[i] = (uint16_t)k;
+        int k = (int)((izs[i] - izmin) * scale);
+        if(k > SORT_BUCKETS - 1) k = SORT_BUCKETS - 1;
+        keys[i] = (uint16_t)k;
         count[k]++;
     }
     uint32_t sum = 0;
@@ -1886,17 +1806,19 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
         sum += c;
     }
     for(int i = 0; i < n; i++)
-        sort_order[count[sort_keys[i]]++] = (uint16_t)i;
+        order[count[keys[i]]++] = (uint16_t)i;
 
     for(int o = 0; o < n; o++) {
-        const sorted_splat_t *r = &sort_recs[sort_order[o]];
+        const int i = order[o];
+        const sorted_splat_t *r = &recs[i];
+        SHZ_PREFETCH(&recs[order[o + SORT_AHEAD]]);
         if(light_iz > 0.0f && r->iz > light_iz) {   /* the first splat nearer than the light */
             draw_light_marker();
             light_iz = 0.0f;
         }
         uint32_t *h = (uint32_t *)DR_TARGET();
         h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
-        h[4] = r->col; h[5] = r->spec; h[6] = 0; h[7] = 0;
+        h[4] = r->col; h[5] = glow ? glow_offset(glow[i]) : 0; h[6] = 0; h[7] = 0;
         DR_COMMIT(h);
         union { float f; uint32_t u; } *q = DR_TARGET();
         q[0].u = PVR_CMD_VERTEX_EOL;
@@ -1907,7 +1829,7 @@ static void emit_presorted(int n, float izmin, float izmax, uint32_t h0, uint32_
         q = DR_TARGET();
         q[0].f = r->sy + r->ay + r->by; q[1].f = r->iz;
         q[2].f = r->sx - r->ax + r->bx; q[3].f = r->sy - r->ay + r->by;
-        q[4].u = 0; q[5].u = spr_auv; q[6].u = spr_buv; q[7].u = spr_cuv;
+        q[4].u = 0; q[5].u = auv; q[6].u = buv; q[7].u = cuv;
         DR_COMMIT(q);
     }
     if(light_iz > 0.0f)
@@ -1934,7 +1856,7 @@ static void update_lighting(void) {
     }
     lit_phase = (lit_phase + 1) % LIGHT_STRIDE;
 
-    const float lpx = light_pos[0], lpy = light_pos[1], lpz = light_pos[2];
+    const shz_vec3_t lp = light_pos;
     const float lr2 = light_range2;
     const float gain = LIGHT_GAIN * 256.0f;
     for(int i = start; i < splat_total; i += step) {
@@ -1942,14 +1864,13 @@ static void update_lighting(void) {
         /* n is the splat's shortest axis scaled by flatness f, so round splats
            (f = 0) take the light evenly and flat ones by their facing.
            Two-sided, since splat normals have no sign. */
-        float lx = lpx - s->px, ly = lpy - s->py, lz = lpz - s->pz;
-        float d2 = lx * lx + ly * ly + lz * lz + 1e-4f;
-        float ia = frsqrt(lr2 + d2);
-        float atten = lr2 * ia * ia;                 /* r^2 / (r^2 + d^2) */
-        float nx = s->m[0][3], ny = s->m[1][3], nz = s->m[2][3];
-        float f2 = nx * nx + ny * ny + nz * nz;
-        float f = f2 * frsqrt(f2 + 1e-12f);
-        float ndl = fabsf(nx * lx + ny * ly + nz * lz) * frsqrt(d2);
+        const shz_vec3_t l = shz_vec3_sub(lp, s->pos);
+        const shz_vec3_t n = shz_vec3_init(s->m[0].w, s->m[1].w, s->m[2].w);
+        const shz_vec2_t ll_ln = shz_vec3_dot2(l, l, n);
+        const float d2 = ll_ln.x + 1e-4f;
+        const float atten = lr2 * shz_invf_fsrra(lr2 + d2);   /* r^2 / (r^2 + d^2) */
+        const float f = shz_sqrtf_fsrra(shz_vec3_magnitude_sqr(n) + 1e-12f);
+        const float ndl = shz_fabsf(ll_ln.y) * shz_inv_sqrtf_fsrra(d2);
         int kl = (int)((1.0f - f + ndl) * atten * gain);
         uint32_t col = s->argb;
         uint32_t kr = LIGHT_AMBIENT + kl;
@@ -2023,13 +1944,13 @@ static void draw_logo_mark(float cx, float cy, float size, float t, float alpha)
     const float k = size / 120.0f;
     uint32_t a = (uint32_t)(alpha * 0.75f * 255.0f);
     for(int i = 0; i < 3; i++) {
-        float th = e[i][4] * (F_PI / 180.0f) + 0.06f * sinf(t * 0.7f + e[i][5]);
-        float c = cosf(th), sn = sinf(th);
-        float x = cx + (e[i][0] - 60.0f + 2.0f * sinf(t * 0.5f + e[i][5])) * k;
-        float y = cy + (e[i][1] - 60.0f + 2.0f * cosf(t * 0.6f + e[i][5])) * k;
+        const shz_sincos_t tilt = shz_sincosf(SHZ_DEG_TO_RAD(e[i][4]) + 0.06f * shz_sinf(t * 0.7f + e[i][5]));
+        float x = cx + (e[i][0] - 60.0f + 2.0f * shz_sinf(t * 0.5f + e[i][5])) * k;
+        float y = cy + (e[i][1] - 60.0f + 2.0f * shz_cosf(t * 0.6f + e[i][5])) * k;
         float rx = e[i][2] * k, ry = e[i][3] * k;
-        float z = 50.0f + 10.0f * sinf(t * 0.9f + e[i][5]);    /* in front of any splat */
-        emit_sprite(&hdr_disc, x, y, z, rx * c, rx * sn, -ry * sn, ry * c, (a << 24) | rgb[i]);
+        float z = 50.0f + 10.0f * shz_sinf(t * 0.9f + e[i][5]);    /* in front of any splat */
+        emit_sprite(&hdr_disc, x, y, z, rx * tilt.cos, rx * tilt.sin, -ry * tilt.sin, ry * tilt.cos,
+                    (a << 24) | rgb[i]);
     }
 }
 
@@ -2060,7 +1981,7 @@ static void render_loading(float p, float t) {
     frame_wait();
     pvr_scene_begin();
     pvr_list_begin(PVR_LIST_OP_POLY);
-    pvr_prim(&hud_hdr, sizeof(hud_hdr));
+    TA_SUBMIT(&hud_hdr);
     hud_text_centred(256, load_title, 0xfff0f4f8);
     snprintf(line, sizeof(line), "%s  %d%%", sd_mounted ? "READING SD CARD" : "LOADING", (int)(p * 100.0f));
     hud_text_centred(278, line, 0xffb8a8f0);
@@ -2074,15 +1995,15 @@ static void render_loading(float p, float t) {
         if(u > p)
             col = 0x302c60e0;
         else {
-            float a = 0.55f + 0.25f * sinf(t * 6.0f - i * 0.45f);
+            float a = 0.55f + 0.25f * shz_sinf(t * 6.0f - i * 0.45f);
             col = ((uint32_t)(a * 255.0f) << 24) | 0xd090f8;
         }
         emit_sprite(&hdr_plain, x, y, 90.0f, 9.0f, 0.0f, 0.0f, 4.0f, col);
     }
     for(int k = 0; k < 24 && p > 0.02f; k++) {   /* motes rising off it */
-        float h1 = fabsf(fmodf(sinf(k * 12.9898f) * 43758.55f, 1.0f));   /* scattered */
-        float h2 = fabsf(fmodf(sinf(k * 78.233f) * 12345.67f, 1.0f));
-        float ph = fmodf(t * (0.5f + 0.4f * h2) + h1 * 3.0f, 1.0f);
+        float h1 = shz_fractf(shz_fabsf(shz_sinf(k * 12.9898f)) * 43758.55f);   /* scattered */
+        float h2 = shz_fractf(shz_fabsf(shz_sinf(k * 78.233f)) * 12345.67f);
+        float ph = shz_fractf(t * (0.5f + 0.4f * h2) + h1 * 3.0f);
         float x = x0 + h1 * (head - x0);
         float a = (1.0f - ph) * 0.6f;
         emit_sprite(&hdr_plain, x, y - 6.0f - ph * 54.0f, 92.0f, 2.5f, 0.0f, 0.0f, 2.5f,
@@ -2105,7 +2026,7 @@ static const char *const title_url = "GITHUB.COM/MAVERICKUK/DCSPLAT";
 static void render_title(float t) {
     float fade = t < 1.0f ? t : 1.0f;
     pvr_list_begin(PVR_LIST_OP_POLY);
-    pvr_prim(&hud_hdr, sizeof(hud_hdr));
+    TA_SUBMIT(&hud_hdr);
 #ifdef DCSPLAT_DIAG
     {
         static int frames;
@@ -2187,8 +2108,8 @@ static void hud_quad(float x, float y, float w, float h, uint32_t col) {
 static void hud_text(float x, float y, const char *str, uint32_t col) {
     const float p = HUD_P;                     /* one font pixel, in the 640x480 layout */
     if(lowres) {                               /* start on a whole screen pixel */
-        x = 2.0f * floorf(x * 0.5f);
-        y = 2.0f * floorf(y * 0.5f);
+        x = 2.0f * shz_floorf(x * 0.5f);
+        y = 2.0f * shz_floorf(y * 0.5f);
     }
     const float sh = lowres ? 2.0f : 1.0f;     /* shadow offset: one screen pixel */
     for(; *str; str++, x += HUD_ADVANCE) {
@@ -2238,7 +2159,7 @@ static void detail_update(const pvr_stats_t *st) {
     int basis = detail_cap;
     if(ms > target) {
         float f = target / ms;
-        if(f < 0.7f) f = 0.7f;              /* settle over a few frames */
+        f = shz_fmaxf(f, 0.7f);             /* settle over a few frames */
         detail_cap = (int)((float)basis * f);
     }
     else if(ms < 0.8f * target) {
@@ -2251,7 +2172,7 @@ static void detail_update(const pvr_stats_t *st) {
 static void render_hud(const pvr_stats_t *st) {
     if(show_hud) {
         char line[64];
-        pvr_prim(&hud_hdr, sizeof(hud_hdr));
+        TA_SUBMIT(&hud_hdr);
         snprintf(line, sizeof(line), "FPS %.1f", (double)st->frame_rate);
         hud_text(16, 16, line, 0xffffe070);
         if(detail_fps[detail_level] > 0)
@@ -2338,9 +2259,7 @@ static void director_reset(void) {
 }
 
 static float smooth(float u) {
-    if(u < 0.0f) u = 0.0f;
-    if(u > 1.0f) u = 1.0f;
-    return u * u * (3.0f - 2.0f * u);
+    return shz_smoothstepf(u, 0.0f, 1.0f);
 }
 
 /* Returns 1 when the shot list has wrapped (attract mode: next scene). */
@@ -2358,13 +2277,13 @@ static int director_update(float dt, float now) {
 
     shot_time += dt;
     float e = smooth(shot_time / sh->dur);
-    base_el = from_el + (el - from_el) * e;
-    cam_dist = from_dist + (dist * d0 - from_dist) * e;
-    cam_ty = from_ty + (cam_default[3] + sh->ty * d0 - from_ty) * e;
+    base_el = shz_lerpf(from_el, el, e);
+    cam_dist = shz_lerpf(from_dist, dist * d0, e);
+    cam_ty = shz_lerpf(from_ty, cam_default[3] + sh->ty * d0, e);
     /* orbit speed blends in over the first 1.5 s so the turn never jerks */
-    cam_az += (prev_speed + (sh->az_speed - prev_speed) * smooth(shot_time / 1.5f)) * dt;
+    cam_az += shz_lerpf(prev_speed, sh->az_speed, smooth(shot_time / 1.5f)) * dt;
     /* a little handheld sway */
-    cam_el = base_el + 0.02f * sinf(now * 0.9f) + 0.01f * sinf(now * 2.3f);
+    cam_el = base_el + 0.02f * shz_sinf(now * 0.9f) + 0.01f * shz_sinf(now * 2.3f);
 
     if(shot_time >= sh->dur) {
         prev_speed = sh->az_speed;
@@ -2382,9 +2301,10 @@ static int director_update(float dt, float now) {
 static void light_update(float now) {
     const float d0 = cam_default[2];
     const float R = 0.45f * d0;
-    light_pos[0] = R * cosf(now * 0.6f);
-    light_pos[1] = cam_default[3] + R * (0.1f + 0.35f * sinf(now * 1.1f));
-    light_pos[2] = 0.85f * R * sinf(now * 0.6f);
+    const shz_sincos_t orbit = shz_sincosf(now * 0.6f);
+    light_pos = shz_vec3_init(R * orbit.cos,
+                              cam_default[3] + R * (0.1f + 0.35f * shz_sinf(now * 1.1f)),
+                              0.85f * R * orbit.sin);
     float range = 0.6f * d0;
     light_range2 = range * range;
 }
@@ -2424,7 +2344,7 @@ static size_t music_fill(snd_stream_hnd_t hnd, uintptr_t left, uintptr_t right, 
        settle at about -70 dB; a run of zero codes would drift upwards. */
     static uint8_t quiet[1024] __attribute__((aligned(4)));
     if(!quiet[0])
-        memset(quiet, 0x80, sizeof(quiet));
+        shz_memset(quiet, 0x80, sizeof(quiet));
     while(done < req && music_src != SRC_MUSIC) {
         size_t n = req - done;
         if(music_src == SRC_JINGLE) {
@@ -2473,10 +2393,10 @@ static const uint8_t *align_stereo(const uint8_t *src, size_t size, size_t *half
     uint8_t *buf = memalign(32, h * 2);
     if(!buf)
         return NULL;
-    memcpy(buf, src, half);
-    memset(buf + half, 0x80, h - half);
-    memcpy(buf + h, src + half, half);
-    memset(buf + h + half, 0x80, h - half);
+    shz_memcpy(buf, src, half);
+    shz_memset(buf + half, 0x80, h - half);
+    shz_memcpy(buf + h, src + half, half);
+    shz_memset(buf + h + half, 0x80, h - half);
     printf("dcsplat: realigned a %u-byte stream\n", (unsigned)size);
     return buf;
 }
@@ -2615,8 +2535,8 @@ static void music_update(float dt) {
         music_begin();
     }
     float target = music_on ? 1.0f : 0.0f;
-    if(music_fade < target) music_fade = fminf(target, music_fade + dt / 4.0f);
-    else if(music_fade > target) music_fade = fmaxf(target, music_fade - dt);
+    if(music_fade < target) music_fade = shz_fminf(target, music_fade + dt / 4.0f);
+    else if(music_fade > target) music_fade = shz_fmaxf(target, music_fade - dt);
     int vol = (int)(MUSIC_VOL * music_fade * music_fade);   /* gentle, roughly perceptual */
     if(vol != music_sent) {
         snd_stream_volume(music_stream, vol);
@@ -2665,14 +2585,14 @@ static void *pad_thread(void *arg) {
     return NULL;
 }
 
-static int handle_input(void) {
+static void handle_input(void) {
     static uint32_t prev;
     maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
     if(!dev)
-        return 0;
+        return;
     cont_state_t *st = (cont_state_t *)maple_dev_status(dev);
     if(!st)
-        return 0;
+        return;
 
     static int prev_start_held;
     uint32_t now = pad_buttons, pressed = now & ~prev;
@@ -2680,9 +2600,6 @@ static int handle_input(void) {
     if(now || st->ltrig > 8 || st->rtrig > 8 || abs(st->joyx) > 12 || abs(st->joyy) > 12)
         last_input_ms = timer_ms_gettime64();
 
-    const uint32_t reset = CONT_A | CONT_B | CONT_X | CONT_Y | CONT_START;
-    if((now & reset) == reset)
-        return 1;                           /* A+B+X+Y+Start: the Dreamcast soft reset */
     /* A: tap for the automatic camera, hold for a second for 320x240 */
     {
         static uint64_t a_down;
@@ -2782,13 +2699,10 @@ static int handle_input(void) {
         director_on = 0;                    /* the pad takes over the camera */
     cam_az += jx * 0.0004f;
     cam_el += jy * 0.0003f;
-    if(cam_el < -0.2f) cam_el = -0.2f;
-    if(cam_el > 1.4f) cam_el = 1.4f;
+    cam_el = shz_clampf(cam_el, -0.2f, 1.4f);
 
     cam_dist += (st->ltrig - st->rtrig) * 0.0003f;
-    if(cam_dist < 0.5f) cam_dist = 0.5f;
-    if(cam_dist > 20.0f) cam_dist = 20.0f;
-    return 0;
+    cam_dist = shz_clampf(cam_dist, 0.5f, 20.0f);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2892,7 +2806,7 @@ static void bench_results(int pass) {
         frame_wait();
         pvr_scene_begin();
         pvr_list_begin(PVR_LIST_OP_POLY);
-        pvr_prim(&hud_hdr, sizeof(hud_hdr));
+        TA_SUBMIT(&hud_hdr);
         hud_text(16, 12, "BENCHMARK       AUTOSORT         PRESORT", 0xffffc83d);
         hud_text(16, 30, "SCENE         FPS  CPU  GPU    FPS  CPU  GPU  OPB", 0xffffc83d);
         char line[80];
@@ -3158,7 +3072,7 @@ static void fatal_screen(const char *msg) {
         frame_wait();
         pvr_scene_begin();
         pvr_list_begin(PVR_LIST_OP_POLY);
-        pvr_prim(&hud_hdr, sizeof(hud_hdr));
+        TA_SUBMIT(&hud_hdr);
         hud_text_centred(200, "DCSPLAT CANNOT START", 0xffffc83d);
         hud_text_centred(230, msg, 0xffff6060);
         hud_text_centred(260, title_url, 0xfff0f4f8);
@@ -3420,8 +3334,14 @@ static void pvrtest_run(void) {
 }
 #endif
 
+static void cont_reset_btn_callback(uint8_t addr, uint32_t btns) {
+    (void)addr; (void)btns;
+    arch_exit();
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
+    cont_btn_callback(0, CONT_RESET_BUTTONS, cont_reset_btn_callback);
     crash_install();
 
 #ifdef DCSPLAT_DIAG
@@ -3440,11 +3360,14 @@ int main(int argc, char **argv) {
     lit_cols = memalign(32, MAX_SPLATS * sizeof(uint32_t));
     sort_recs = memalign(32, MAX_SPLATS * sizeof(sorted_splat_t));
     sort_keys = malloc(MAX_SPLATS * sizeof(uint16_t));
-    sort_order = malloc(MAX_SPLATS * sizeof(uint16_t));
+    sort_order = calloc(MAX_SPLATS + SORT_AHEAD, sizeof(uint16_t));
+    sort_iz = memalign(32, MAX_SPLATS * sizeof(float));
+    sort_glow = memalign(32, MAX_SPLATS);
     DIAG("setup_pvr");
     setup_pvr();                            /* first, so problems can be shown on screen */
     DIAG("pvr ready, vram free %lu KB", (unsigned long)(pvr_mem_available() / 1024));
-    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order)
+    if(!splats || !lit_cols || !sort_recs || !sort_keys || !sort_order ||
+       !sort_iz || !sort_glow)
         fatal_screen("OUT OF MEMORY");
     DIAG("find_scenes");
 #ifndef DCSPLAT_SHOTS
@@ -3593,8 +3516,8 @@ int main(int argc, char **argv) {
             }
         }
 #endif
-        if(!bench_on && handle_input())
-            break;
+        if(!bench_on)
+            handle_input();
 
         uint64_t now_ms = timer_ms_gettime64();
         float dt = (float)(now_ms - prev_ms) / 1000.0f;
@@ -3618,9 +3541,10 @@ int main(int argc, char **argv) {
 #ifdef DCSPLAT_SHOTS
         if(shots_update(dt))
             break;
-        light_pos[0] = 0.45f * cam_default[2] * cosf(1.2f);   /* a fixed, flattering lamp spot */
-        light_pos[1] = cam_default[3] + 0.45f * cam_default[2] * 0.4f;
-        light_pos[2] = 0.38f * cam_default[2] * sinf(1.2f);
+        const shz_sincos_t lamp = shz_sincosf(1.2f);          /* a fixed, flattering lamp spot */
+        light_pos = shz_vec3_init(0.45f * cam_default[2] * lamp.cos,
+                                  cam_default[3] + 0.45f * cam_default[2] * 0.4f,
+                                  0.38f * cam_default[2] * lamp.sin);
 #endif
 #ifdef DCSPLAT_SELFTEST
         /* Emulator self-test: alternate the sort mode every 6 seconds. */
@@ -3674,7 +3598,4 @@ int main(int argc, char **argv) {
                    sort_mode ? "cpu" : "pvr", (unsigned long)(music_streamed / 1024));
         }
     }
-
-    pvr_shutdown();
-    return 0;
 }
